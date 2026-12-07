@@ -21,6 +21,7 @@ use walkdir::WalkDir;
 
 use self::errors::KakeboError;
 use file_management::file_writer_from_naive_date;
+use types::Id;
 use v1_expenses::{
     advancement::Advancement, debt::Debt, group_expense::GroupExpense,
     recurring_expense::RecurringExpense, single_expense::SingleExpense,
@@ -29,6 +30,7 @@ use v1_expenses::{
 mod entries;
 mod errors;
 mod file_management;
+mod types;
 mod v1_expenses;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -879,8 +881,13 @@ fn v1_run() -> Result<(), KakeboError> {
     write_file(path, &expenses)
 }
 
+fn v2_run() -> Result<(), KakeboError> {
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    let result = v1_run();
+    // let result = v1_run();
+    let result = v2_run();
     if let Err(error) = result {
         println!("{}", error);
         return ExitCode::FAILURE;
