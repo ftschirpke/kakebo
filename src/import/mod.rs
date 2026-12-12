@@ -216,7 +216,7 @@ mod tests {
     fn stored_transactions_left_out_and_rest_sorted_oldest_first() {
         let directory = TestDirectory::new("import-not-yet-stored");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         manager
             .append(&december_file(&vault), grocery_purchase())
             .unwrap();
@@ -235,7 +235,7 @@ mod tests {
     fn transactions_stored_in_file_of_booking_month() {
         let directory = TestDirectory::new("import-month-files");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["insurance", "rent"]);
 
         store_until_decider_stops(
@@ -272,7 +272,7 @@ mod tests {
     fn decided_transactions_stored_with_category() {
         let directory = TestDirectory::new("import-decided");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["rent", "canteen"]);
 
         let stored_count =
@@ -299,7 +299,7 @@ mod tests {
     fn transactions_after_decider_stops_not_stored() {
         let directory = TestDirectory::new("import-stopped");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["rent"]);
 
         let stored_count =
@@ -316,7 +316,7 @@ mod tests {
     fn new_category_offered_for_next_transaction_and_stored_once() {
         let directory = TestDirectory::new("import-new-category");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["canteen", "canteen"]);
 
         store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
@@ -336,7 +336,7 @@ mod tests {
     fn earlier_choice_for_counterparty_suggested_until_changed() {
         let directory = TestDirectory::new("import-suggestion");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["canteen", "restaurant", "canteen"]);
         let coffee_on =
             |id: &str, day: i8| bank_transaction(id, Date::constant(2026, 12, day), "Mensa");
@@ -363,7 +363,7 @@ mod tests {
     fn added_subcategory_brings_missing_parent() {
         let directory = TestDirectory::new("import-add-subcategory");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
 
         add_category_with_parent(
             &mut manager,
@@ -382,7 +382,7 @@ mod tests {
     fn known_category_not_added_again() {
         let directory = TestDirectory::new("import-add-known");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         add_category_with_parent(&mut manager, &vault.categories, &category("groceries")).unwrap();
 
         add_category_with_parent(&mut manager, &vault.categories, &category("groceries")).unwrap();
@@ -397,14 +397,14 @@ mod tests {
     fn each_decision_saved_before_next_one() {
         let directory = TestDirectory::new("import-saved-each");
         let vault = vault_in(&directory);
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["rent"]);
 
         store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
             .unwrap();
         std::mem::forget(manager);
 
-        let mut reopened = FileManager::new(CacheLimits::default());
+        let mut reopened = FileManager::unencrypted(CacheLimits::default());
         assert_eq!(
             reopened
                 .records::<Transaction>(&december_file(&vault))

@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use inquire::{Select, Text};
+use inquire::{Password, Select, Text};
 
 use crate::{
-    entries::transaction::AccountId,
+    entries::transaction::{AccountId, Transaction},
     errors::KakeboError,
     file_management::FileManager,
     import::{
@@ -11,25 +11,77 @@ use crate::{
         account_format::{self, AccountFormats},
         prompt::PromptDecider,
     },
+    overview::{self, MonthlyOverview},
     vault::Vault,
+    vault_key::VaultKey,
 };
 
 const IMPORT_CSV: &str = "Import CSV";
+const MONTHLY_OVERVIEW: &str = "Monthly overview";
 const QUIT: &str = "Quit";
+const MONTH_LABEL_FORMAT: &str = "%Y-%m";
 const HOME_PREFIX: &str = "~/";
+
+pub fn unlocked_or_new_key(vault: &Vault) -> Result<VaultKey, KakeboError> {
+    if vault.key.exists() {
+        let password = Password::new("Vault password")
+            .without_confirmation()
+            .prompt()?;
+        return VaultKey::unlocked_with(&password, &std::fs::read(&vault.key)?);
+    }
+    if vault.holds_encrypted_data()? {
+        return Err(KakeboError::InvalidKeyFile(format!(
+            "{} is missing, but the vault holds encrypted data",
+            vault.key.display()
+        )));
+    }
+    println!("New vault. The password cannot be recovered if it is lost.");
+    let password = Password::new("Choose vault password").prompt()?;
+    let key = VaultKey::generate();
+    if let Some(directory) = vault.key.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    std::fs::write(&vault.key, key.locked_with(&password)?)?;
+    Ok(key)
+}
 
 pub fn run(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
     loop {
-        let actions = vec![IMPORT_CSV, QUIT];
-        match Select::new("kakebo", actions).prompt_skippable()? {
-            Some(IMPORT_CSV) => {
-                if let Err(error) = import_csv_at_prompted_path(manager, vault) {
-                    println!("{error}");
-                }
-            }
+        let actions = vec![IMPORT_CSV, MONTHLY_OVERVIEW, QUIT];
+        let outcome = match Select::new("kakebo", actions).prompt_skippable()? {
+            Some(IMPORT_CSV) => import_csv_at_prompted_path(manager, vault),
+            Some(MONTHLY_OVERVIEW) => show_monthly_overview(manager, vault),
             _ => return Ok(()),
+        };
+        if let Err(error) = outcome {
+            println!("{error}");
         }
     }
+}
+
+fn show_monthly_overview(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
+    let months = vault.months_with_transactions_newest_first()?;
+    if months.is_empty() {
+        println!("No transactions stored yet.");
+        return Ok(());
+    }
+    let labels: Vec<String> = months
+        .iter()
+        .map(|month| month.strftime(MONTH_LABEL_FORMAT).to_string())
+        .collect();
+    let Some(chosen) = Select::new("Month", labels.clone()).prompt_skippable()? else {
+        return Ok(());
+    };
+    let chosen_months = months
+        .iter()
+        .zip(&labels)
+        .filter(|(_, label)| **label == chosen);
+    for (month, _) in chosen_months {
+        let transactions = manager.records::<Transaction>(&vault.transactions_of_month(*month))?;
+        let overview = MonthlyOverview::of(transactions);
+        println!("\n{}\n", overview::render(*month, &overview));
+    }
+    Ok(())
 }
 
 fn import_csv_at_prompted_path(

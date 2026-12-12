@@ -14,7 +14,7 @@ pub struct TransactionId(pub String);
 #[serde(transparent)]
 pub struct AccountId(pub String);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(transparent)]
 pub struct Category(pub String);
 

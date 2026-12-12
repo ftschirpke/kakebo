@@ -8,7 +8,7 @@ use std::{
 use chrono::NaiveDate;
 use serde::{de::DeserializeOwned, Serialize};
 
-use crate::errors::KakeboError;
+use crate::{errors::KakeboError, vault_key::VaultKey};
 
 pub mod jsonl;
 
@@ -81,13 +81,16 @@ struct OpenFile {
 }
 
 impl OpenFile {
-    fn load<T: Record>(path: &Path) -> Result<Self, KakeboError> {
-        let stored = read_or_empty(path)?;
-        let records: Vec<T> = jsonl::read_records(stored.as_slice())?;
+    fn load<T: Record>(path: &Path, storage: &Storage) -> Result<Self, KakeboError> {
+        let content = match read_if_existing(path)? {
+            Some(stored) => storage.content_of(&stored)?,
+            None => Vec::new(),
+        };
+        let records: Vec<T> = jsonl::read_records(content.as_slice())?;
         Ok(Self {
             path: path.to_owned(),
             records: Box::new(records),
-            approximate_bytes: stored.len() as u64,
+            approximate_bytes: content.len() as u64,
             has_unsaved_records: false,
         })
     }
@@ -111,19 +114,41 @@ impl OpenFile {
         Ok(())
     }
 
-    fn save(&mut self) -> Result<(), KakeboError> {
+    fn save(&mut self, storage: &Storage) -> Result<(), KakeboError> {
         if self.has_unsaved_records {
-            write_atomically(&self.path, &self.records.serialized()?)?;
+            let stored = storage.stored_form_of(&self.records.serialized()?)?;
+            write_atomically(&self.path, &stored)?;
             self.has_unsaved_records = false;
         }
         Ok(())
     }
 }
 
-fn read_or_empty(path: &Path) -> Result<Vec<u8>, KakeboError> {
+enum Storage {
+    Unencrypted,
+    Encrypted(VaultKey),
+}
+
+impl Storage {
+    fn stored_form_of(&self, content: &[u8]) -> Result<Vec<u8>, KakeboError> {
+        match self {
+            Storage::Unencrypted => Ok(content.to_vec()),
+            Storage::Encrypted(key) => key.encrypt(content),
+        }
+    }
+
+    fn content_of(&self, stored: &[u8]) -> Result<Vec<u8>, KakeboError> {
+        match self {
+            Storage::Unencrypted => Ok(stored.to_vec()),
+            Storage::Encrypted(key) => key.decrypt(stored),
+        }
+    }
+}
+
+fn read_if_existing(path: &Path) -> Result<Option<Vec<u8>>, KakeboError> {
     match fs::read(path) {
-        Ok(stored) => Ok(stored),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(stored) => Ok(Some(stored)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
@@ -148,13 +173,24 @@ fn holds_other_record_type(path: &Path) -> KakeboError {
 
 pub struct FileManager {
     limits: CacheLimits,
+    storage: Storage,
     open_files_least_recently_used_first: Vec<OpenFile>,
 }
 
 impl FileManager {
-    pub fn new(limits: CacheLimits) -> Self {
+    pub fn encrypted(limits: CacheLimits, key: VaultKey) -> Self {
         Self {
             limits,
+            storage: Storage::Encrypted(key),
+            open_files_least_recently_used_first: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn unencrypted(limits: CacheLimits) -> Self {
+        Self {
+            limits,
+            storage: Storage::Unencrypted,
             open_files_least_recently_used_first: Vec::new(),
         }
     }
@@ -171,7 +207,7 @@ impl FileManager {
 
     pub fn save_all(&mut self) -> Result<(), KakeboError> {
         for file in &mut self.open_files_least_recently_used_first {
-            file.save()?;
+            file.save(&self.storage)?;
         }
         Ok(())
     }
@@ -196,7 +232,7 @@ impl FileManager {
     fn most_recently_used<T: Record>(&mut self, path: &Path) -> Result<&mut OpenFile, KakeboError> {
         let file = match self.position(path) {
             Some(position) => self.open_files_least_recently_used_first.remove(position),
-            None => OpenFile::load::<T>(path)?,
+            None => OpenFile::load::<T>(path, &self.storage)?,
         };
         self.open_files_least_recently_used_first.push(file);
         self.close_least_recently_used_over_limits()?;
@@ -206,7 +242,7 @@ impl FileManager {
 
     fn close_least_recently_used_over_limits(&mut self) -> Result<(), KakeboError> {
         while self.open_files_least_recently_used_first.len() > 1 && self.exceeds_limits() {
-            self.open_files_least_recently_used_first[0].save()?;
+            self.open_files_least_recently_used_first[0].save(&self.storage)?;
             self.open_files_least_recently_used_first.remove(0);
         }
         Ok(())
@@ -237,7 +273,7 @@ mod tests {
     const UNLIMITED_BYTES: u64 = u64::MAX;
 
     fn manager_with_max_open_files(max_open_file_count: usize) -> FileManager {
-        FileManager::new(CacheLimits {
+        FileManager::unencrypted(CacheLimits {
             max_open_file_count,
             max_open_bytes: UNLIMITED_BYTES,
         })
@@ -251,7 +287,7 @@ mod tests {
     fn appended_record_visible_in_records() {
         let directory = TestDirectory::new("manager-append-visible");
         let path = directory.file("categorizations.jsonl");
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
 
         manager.append(&path, category("groceries")).unwrap();
         manager.append(&path, category("restaurant")).unwrap();
@@ -268,7 +304,7 @@ mod tests {
         let path = directory.file("transactions.jsonl");
         let stored = jsonl::serialize_records(&[grocery_purchase()]).unwrap();
         write_atomically(&path, &stored).unwrap();
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
 
         assert_eq!(
             manager.records::<Transaction>(&path).unwrap(),
@@ -280,7 +316,7 @@ mod tests {
     fn reading_missing_file_creates_nothing() {
         let directory = TestDirectory::new("manager-missing");
         let path = directory.file("categorizations.jsonl");
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
 
         assert!(manager.records::<Category>(&path).unwrap().is_empty());
         drop(manager);
@@ -292,7 +328,7 @@ mod tests {
     fn append_written_on_save_not_before() {
         let directory = TestDirectory::new("manager-save");
         let path = directory.file("categorizations.jsonl");
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
 
         manager.append(&path, category("groceries")).unwrap();
         assert!(!path.exists());
@@ -305,7 +341,7 @@ mod tests {
     fn save_keeps_earlier_records_and_leaves_no_unfinished_file() {
         let directory = TestDirectory::new("manager-save-twice");
         let path = directory.file("nested/categorizations.jsonl");
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
 
         manager.append(&path, category("groceries")).unwrap();
         manager.save_all().unwrap();
@@ -324,7 +360,7 @@ mod tests {
     fn dropped_manager_saves() {
         let directory = TestDirectory::new("manager-drop");
         let path = directory.file("categorizations.jsonl");
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
 
         manager.append(&path, category("groceries")).unwrap();
         drop(manager);
@@ -361,7 +397,7 @@ mod tests {
         );
         let stored = jsonl::serialize_records(&[category("groceries")]).unwrap();
         write_atomically(&first, &stored).unwrap();
-        let mut manager = FileManager::new(CacheLimits {
+        let mut manager = FileManager::unencrypted(CacheLimits {
             max_open_file_count: DEFAULT_MAX_OPEN_FILE_COUNT,
             max_open_bytes: stored.len() as u64,
         });
@@ -378,7 +414,7 @@ mod tests {
     fn file_over_byte_limit_stays_open_while_most_recent() {
         let directory = TestDirectory::new("manager-oversized");
         let path = directory.file("categorizations.jsonl");
-        let mut manager = FileManager::new(CacheLimits {
+        let mut manager = FileManager::unencrypted(CacheLimits {
             max_open_file_count: DEFAULT_MAX_OPEN_FILE_COUNT,
             max_open_bytes: 1,
         });
@@ -411,7 +447,7 @@ mod tests {
     fn append_of_other_record_type_rejected() {
         let directory = TestDirectory::new("manager-type-mismatch");
         let path = directory.file("categorizations.jsonl");
-        let mut manager = FileManager::new(CacheLimits::default());
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
         manager.append(&path, category("groceries")).unwrap();
 
         let appended = manager.append(&path, grocery_purchase());
@@ -419,5 +455,49 @@ mod tests {
 
         assert!(matches!(appended, Err(KakeboError::InvalidArgument(_))));
         assert_eq!(records_on_disk::<Category>(&path), [category("groceries")]);
+    }
+
+    const PASSWORD: &str = "correct horse";
+
+    fn encrypted_file_with_groceries(path: &Path) -> Vec<u8> {
+        let key = VaultKey::generate();
+        let locked_key = key.locked_with(PASSWORD).unwrap();
+        let mut manager = FileManager::encrypted(CacheLimits::default(), key);
+        manager.append(path, category("groceries")).unwrap();
+        manager.save_all().unwrap();
+        locked_key
+    }
+
+    #[test]
+    fn encrypted_file_readable_only_through_password_locked_key() {
+        let directory = TestDirectory::new("manager-encrypted");
+        let path = directory.file("categories.jsonl.age");
+
+        let locked_key = encrypted_file_with_groceries(&path);
+
+        let stored = fs::read(&path).unwrap();
+        assert!(!stored
+            .windows(b"groceries".len())
+            .any(|window| window == b"groceries"));
+        let key = VaultKey::unlocked_with(PASSWORD, &locked_key).unwrap();
+        let mut reopened = FileManager::encrypted(CacheLimits::default(), key);
+        assert_eq!(
+            reopened.records::<Category>(&path).unwrap(),
+            [category("groceries")]
+        );
+    }
+
+    #[test]
+    fn file_of_other_vault_key_rejected() {
+        let directory = TestDirectory::new("manager-other-key");
+        let path = directory.file("categories.jsonl.age");
+        encrypted_file_with_groceries(&path);
+
+        let mut other = FileManager::encrypted(CacheLimits::default(), VaultKey::generate());
+
+        assert!(matches!(
+            other.records::<Category>(&path),
+            Err(KakeboError::Decryption(_))
+        ));
     }
 }

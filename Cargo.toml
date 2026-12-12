@@ -4,20 +4,20 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-age = { version = "0.10.0" }
-chrono = { version = "0.4.38", features = ["serde"] }
+age = "0.13.0"
+chrono = { version = "0.4.46", features = ["serde"] }
 chronoutil = "0.2.7"
-clap = { version = "4.5.0", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 csv = "1.4.0"
-dirs = "6.0.0"
-inquire = { version = "0.7.5", features = ["date"] }
-jiff = { version = "1.0.2", features = ["serde"] }
-lz4_flex = "0.11.3"
-rmp-serde = "1.3.0"
-rust_decimal = "1.35.0"
-serde = { version = "1.0.203", features = ["derive"] }
-serde_json = "1.0.154"
+dirs = "7.0.0"
+inquire = { version = "0.9.5", features = ["date"] }
+jiff = { version = "1.1.1", features = ["serde"] }
+lz4_flex = "0.14.2"
+rmp-serde = "1.3.1"
+rust_decimal = "1.43.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
-thiserror = "1.0.56"
-toml = "0.8.10"
-walkdir = "2.5.0"
+thiserror = "2.0.21"
+toml = "1.2.3"
+walkdir = "3.1.1"

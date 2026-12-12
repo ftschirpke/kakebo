@@ -8,7 +8,7 @@ use std::{
     process::ExitCode,
 };
 
-use age::{secrecy::Secret, Decryptor, Encryptor};
+use age::{secrecy::SecretString, Decryptor, Encryptor};
 use chrono::Local;
 use chronoutil::RelativeDuration;
 use clap::{Parser, Subcommand};
@@ -33,11 +33,13 @@ mod errors;
 mod file_management;
 mod import;
 mod menu;
+mod overview;
 #[cfg(test)]
 mod test_support;
 mod types;
 mod v1_expenses;
 mod vault;
+mod vault_key;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KakeboConfig {
@@ -264,11 +266,9 @@ where
         .without_confirmation()
         .prompt()?;
     let mut file = File::open(path)?;
-    let decryptor = match Decryptor::new(&mut file)? {
-        Decryptor::Passphrase(decr) => decr,
-        _ => unreachable!(),
-    };
-    let mut decrypt_reader = decryptor.decrypt(&Secret::new(passphrase.to_owned()), None)?;
+    let decryptor = Decryptor::new(&mut file)?;
+    let password_lock = age::scrypt::Identity::new(SecretString::from(passphrase));
+    let mut decrypt_reader = decryptor.decrypt(std::iter::once(&password_lock as _))?;
     let mut decode_reader = FrameDecoder::new(&mut decrypt_reader);
     let expenses = rmp_serde::decode::from_read(&mut decode_reader)?;
     println!("Expenses parsed from {}", path.display());
@@ -284,7 +284,7 @@ where
         .without_confirmation()
         .prompt()?;
     let mut file = File::create(path)?;
-    let encryptor = Encryptor::with_user_passphrase(Secret::new(passphrase.to_owned()));
+    let encryptor = Encryptor::with_user_passphrase(SecretString::from(passphrase));
     let mut encrypt_writer = encryptor.wrap_output(&mut file)?;
     let mut compress_writer = FrameEncoder::new(&mut encrypt_writer);
     rmp_serde::encode::write(&mut compress_writer, expenses)?;
@@ -902,8 +902,9 @@ enum V2Command {
 
 fn v2_run() -> Result<(), KakeboError> {
     let args = V2Args::parse();
-    let mut manager = FileManager::new(CacheLimits::default());
     let vault = Vault::in_directory(&args.vault);
+    let key = menu::unlocked_or_new_key(&vault)?;
+    let mut manager = FileManager::encrypted(CacheLimits::default(), key);
     match args.command {
         Some(V2Command::Import { csv }) => menu::import_csv(&mut manager, &vault, &csv)?,
         None => menu::run(&mut manager, &vault)?,

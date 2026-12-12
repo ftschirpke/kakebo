@@ -23,6 +23,8 @@ pub enum KakeboError {
         line_number: usize,
         source: serde_json::Error,
     },
+    #[error("Invalid key file: {0}")]
+    InvalidKeyFile(String),
     #[error("CSV error: {0}")]
     Csv(#[from] csv::Error),
     #[error("Line {line}: invalid {column} \"{value}\"")]
