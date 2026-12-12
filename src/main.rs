@@ -20,23 +20,24 @@ use serde_json::to_writer;
 use walkdir::WalkDir;
 
 use self::errors::KakeboError;
-use entries::transaction::AccountId;
 use file_management::{file_writer_from_naive_date, CacheLimits, FileManager};
-use import::{prompt::PromptDecider, StoragePaths};
 use types::Id;
 use v1_expenses::{
     advancement::Advancement, debt::Debt, group_expense::GroupExpense,
     recurring_expense::RecurringExpense, single_expense::SingleExpense,
 };
+use vault::Vault;
 
 mod entries;
 mod errors;
 mod file_management;
 mod import;
+mod menu;
 #[cfg(test)]
 mod test_support;
 mod types;
 mod v1_expenses;
+mod vault;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KakeboConfig {
@@ -886,53 +887,58 @@ fn v1_run() -> Result<(), KakeboError> {
     write_file(path, &expenses)
 }
 
-const TESTING_DIRECTORY: &str = "testing-dir";
-const TRANSACTIONS_FILE: &str = "transactions.jsonl";
-const CATEGORIES_FILE: &str = "categories.jsonl";
-
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct V2Args {
+    vault: PathBuf,
     #[command(subcommand)]
-    command: V2Command,
+    command: Option<V2Command>,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, PartialEq, Eq)]
 enum V2Command {
-    Import { account: String, bank_csv: PathBuf },
+    Import { csv: PathBuf },
 }
 
 fn v2_run() -> Result<(), KakeboError> {
     let args = V2Args::parse();
     let mut manager = FileManager::new(CacheLimits::default());
+    let vault = Vault::in_directory(&args.vault);
     match args.command {
-        V2Command::Import { account, bank_csv } => {
-            let parsed = import::bank_csv::parse(&AccountId(account), &std::fs::read(bank_csv)?)?;
-            let parsed_count = parsed.len();
-            let paths = StoragePaths {
-                transactions: Path::new(TESTING_DIRECTORY).join(TRANSACTIONS_FILE),
-                categories: Path::new(TESTING_DIRECTORY).join(CATEGORIES_FILE),
-            };
-            let undecided =
-                import::not_yet_stored_oldest_first(&mut manager, &paths.transactions, parsed)?;
-            let undecided_count = undecided.len();
-            println!(
-                "{} already stored, {undecided_count} to decide. Esc stops.",
-                parsed_count - undecided_count
-            );
-            let stored_count = import::store_until_decider_stops(
-                &mut manager,
-                &paths,
-                undecided,
-                &mut PromptDecider,
-            )?;
-            println!(
-                "\nStored {stored_count}, {} left for next time.",
-                undecided_count - stored_count
-            );
-        }
+        Some(V2Command::Import { csv }) => menu::import_csv(&mut manager, &vault, &csv)?,
+        None => menu::run(&mut manager, &vault)?,
     }
     manager.save_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_alone_opens_menu() {
+        let args = V2Args::try_parse_from(["kakebo", "my-vault"]).unwrap();
+        assert_eq!(args.vault, PathBuf::from("my-vault"));
+        assert_eq!(args.command, None);
+    }
+
+    #[test]
+    fn vault_then_import_with_csv_path() {
+        let args =
+            V2Args::try_parse_from(["kakebo", "my-vault", "import", "Downloads/bank.csv"]).unwrap();
+        assert_eq!(args.vault, PathBuf::from("my-vault"));
+        assert_eq!(
+            args.command,
+            Some(V2Command::Import {
+                csv: PathBuf::from("Downloads/bank.csv")
+            })
+        );
+    }
+
+    #[test]
+    fn vault_required() {
+        assert!(V2Args::try_parse_from(["kakebo"]).is_err());
+    }
 }
 
 fn main() -> ExitCode {

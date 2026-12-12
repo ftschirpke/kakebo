@@ -1,4 +1,9 @@
-use std::{env::temp_dir, fs::remove_dir_all, path::PathBuf, process};
+use std::{
+    env::temp_dir,
+    fs::remove_dir_all,
+    path::{Path, PathBuf},
+    process,
+};
 
 use jiff::civil::Date;
 use rust_decimal::Decimal;
@@ -15,6 +20,10 @@ impl TestDirectory {
     pub fn new(test_name: &str) -> Self {
         let path = temp_dir().join(format!("kakebo-{}-{test_name}", process::id()));
         Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn file(&self, name: &str) -> PathBuf {

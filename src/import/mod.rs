@@ -1,7 +1,4 @@
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
@@ -11,9 +8,11 @@ use crate::{
     },
     errors::KakeboError,
     file_management::FileManager,
+    vault::Vault,
 };
 
-pub mod bank_csv;
+pub mod account_csv;
+pub mod account_format;
 pub mod prompt;
 
 const TRANSACTION_ID_BYTES: usize = 8;
@@ -39,11 +38,6 @@ pub fn transaction_id(
     TransactionId(id)
 }
 
-pub struct StoragePaths {
-    pub transactions: PathBuf,
-    pub categories: PathBuf,
-}
-
 pub trait Decider {
     fn decide(
         &mut self,
@@ -54,38 +48,52 @@ pub trait Decider {
 
 pub fn not_yet_stored_oldest_first(
     manager: &mut FileManager,
-    transactions_path: &Path,
+    vault: &Vault,
     parsed: Vec<BankTransaction>,
 ) -> Result<Vec<BankTransaction>, KakeboError> {
-    let stored_ids: HashSet<&TransactionId> = manager
-        .records::<Transaction>(transactions_path)?
-        .iter()
-        .map(|transaction| &transaction.bank.id)
-        .collect();
-    let mut not_yet_stored: Vec<BankTransaction> = parsed
-        .into_iter()
-        .filter(|transaction| !stored_ids.contains(&transaction.id))
-        .collect();
+    let mut not_yet_stored = Vec::new();
+    for transaction in parsed {
+        let month_file = vault.transactions_of_month(transaction.booking_date);
+        let is_stored = manager
+            .records::<Transaction>(&month_file)?
+            .iter()
+            .any(|stored| stored.bank.id == transaction.id);
+        if !is_stored {
+            not_yet_stored.push(transaction);
+        }
+    }
     not_yet_stored.sort_by_key(|transaction| transaction.booking_date);
     Ok(not_yet_stored)
 }
 
+pub fn add_category_with_parent(
+    manager: &mut FileManager,
+    categories_path: &Path,
+    category: &Category,
+) -> Result<(), KakeboError> {
+    let known = manager.records::<Category>(categories_path)?.to_vec();
+    let with_parent = category.parent().into_iter().chain([category.clone()]);
+    for unknown in with_parent.filter(|category| !known.contains(category)) {
+        manager.append(categories_path, unknown)?;
+    }
+    Ok(())
+}
+
 pub fn store_until_decider_stops(
     manager: &mut FileManager,
-    paths: &StoragePaths,
+    vault: &Vault,
     undecided: Vec<BankTransaction>,
     decider: &mut impl Decider,
 ) -> Result<usize, KakeboError> {
     let mut stored_count = 0;
     for transaction in undecided {
-        let categories = manager.records::<Category>(&paths.categories)?.to_vec();
+        let categories = manager.records::<Category>(&vault.categories)?.to_vec();
         let Some(decision) = decider.decide(&transaction, &categories)? else {
             break;
         };
-        if !categories.contains(&decision.category) {
-            manager.append(&paths.categories, decision.category.clone())?;
-        }
-        manager.append(&paths.transactions, transaction.decided(decision))?;
+        add_category_with_parent(manager, &vault.categories, &decision.category)?;
+        let month_file = vault.transactions_of_month(transaction.booking_date);
+        manager.append(&month_file, transaction.decided(decision))?;
         manager.save_all()?;
         stored_count += 1;
     }
@@ -94,7 +102,7 @@ pub fn store_until_decider_stops(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::{collections::VecDeque, path::PathBuf};
 
     use jiff::civil::Date;
 
@@ -141,11 +149,16 @@ mod tests {
         AccountId("giro".to_string())
     }
 
-    fn paths_in(directory: &TestDirectory) -> StoragePaths {
-        StoragePaths {
-            transactions: directory.file("transactions.jsonl"),
-            categories: directory.file("categories.jsonl"),
-        }
+    fn vault_in(directory: &TestDirectory) -> Vault {
+        Vault::in_directory(directory.path())
+    }
+
+    fn december_file(vault: &Vault) -> PathBuf {
+        vault.transactions_of_month(Date::constant(2026, 12, 1))
+    }
+
+    fn november_insurance() -> BankTransaction {
+        bank_transaction("0d9e51", Date::constant(2026, 11, 28), "Versicherung")
     }
 
     fn rent() -> BankTransaction {
@@ -185,15 +198,15 @@ mod tests {
     #[test]
     fn stored_transactions_left_out_and_rest_sorted_oldest_first() {
         let directory = TestDirectory::new("import-not-yet-stored");
-        let paths = paths_in(&directory);
+        let vault = vault_in(&directory);
         let mut manager = FileManager::new(CacheLimits::default());
         manager
-            .append(&paths.transactions, grocery_purchase())
+            .append(&december_file(&vault), grocery_purchase())
             .unwrap();
 
         let not_yet_stored = not_yet_stored_oldest_first(
             &mut manager,
-            &paths.transactions,
+            &vault,
             vec![undecided_grocery_purchase(), coffee(), rent()],
         )
         .unwrap();
@@ -202,19 +215,56 @@ mod tests {
     }
 
     #[test]
+    fn transactions_stored_in_file_of_booking_month() {
+        let directory = TestDirectory::new("import-month-files");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::new(CacheLimits::default());
+        let mut decider = ScriptedDecider::choosing(&["insurance", "rent"]);
+
+        store_until_decider_stops(
+            &mut manager,
+            &vault,
+            vec![november_insurance(), rent()],
+            &mut decider,
+        )
+        .unwrap();
+
+        let stored_ids = |manager: &mut FileManager, day_in_month: Date| -> Vec<TransactionId> {
+            manager
+                .records::<Transaction>(&vault.transactions_of_month(day_in_month))
+                .unwrap()
+                .iter()
+                .map(|transaction| transaction.bank.id.clone())
+                .collect()
+        };
+        assert_eq!(
+            stored_ids(&mut manager, Date::constant(2026, 11, 1)),
+            [november_insurance().id]
+        );
+        assert_eq!(
+            stored_ids(&mut manager, Date::constant(2026, 12, 1)),
+            [rent().id]
+        );
+        let remaining =
+            not_yet_stored_oldest_first(&mut manager, &vault, vec![november_insurance(), rent()])
+                .unwrap();
+        assert!(remaining.is_empty());
+    }
+
+    #[test]
     fn decided_transactions_stored_with_category() {
         let directory = TestDirectory::new("import-decided");
-        let paths = paths_in(&directory);
+        let vault = vault_in(&directory);
         let mut manager = FileManager::new(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["rent", "canteen"]);
 
         let stored_count =
-            store_until_decider_stops(&mut manager, &paths, vec![rent(), coffee()], &mut decider)
+            store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
                 .unwrap();
 
         assert_eq!(stored_count, 2);
         let stored: Vec<(TransactionId, Category)> = manager
-            .records::<Transaction>(&paths.transactions)
+            .records::<Transaction>(&december_file(&vault))
             .unwrap()
             .iter()
             .map(|transaction| (transaction.bank.id.clone(), transaction.category.clone()))
@@ -231,29 +281,28 @@ mod tests {
     #[test]
     fn transactions_after_decider_stops_not_stored() {
         let directory = TestDirectory::new("import-stopped");
-        let paths = paths_in(&directory);
+        let vault = vault_in(&directory);
         let mut manager = FileManager::new(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["rent"]);
 
         let stored_count =
-            store_until_decider_stops(&mut manager, &paths, vec![rent(), coffee()], &mut decider)
+            store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
                 .unwrap();
 
         assert_eq!(stored_count, 1);
         let remaining =
-            not_yet_stored_oldest_first(&mut manager, &paths.transactions, vec![rent(), coffee()])
-                .unwrap();
+            not_yet_stored_oldest_first(&mut manager, &vault, vec![rent(), coffee()]).unwrap();
         assert_eq!(remaining, [coffee()]);
     }
 
     #[test]
     fn new_category_offered_for_next_transaction_and_stored_once() {
         let directory = TestDirectory::new("import-new-category");
-        let paths = paths_in(&directory);
+        let vault = vault_in(&directory);
         let mut manager = FileManager::new(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["canteen", "canteen"]);
 
-        store_until_decider_stops(&mut manager, &paths, vec![rent(), coffee()], &mut decider)
+        store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
             .unwrap();
 
         assert_eq!(
@@ -261,26 +310,60 @@ mod tests {
             [vec![], vec![category("canteen")]]
         );
         assert_eq!(
-            manager.records::<Category>(&paths.categories).unwrap(),
+            manager.records::<Category>(&vault.categories).unwrap(),
             [category("canteen")]
+        );
+    }
+
+    #[test]
+    fn added_subcategory_brings_missing_parent() {
+        let directory = TestDirectory::new("import-add-subcategory");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::new(CacheLimits::default());
+
+        add_category_with_parent(
+            &mut manager,
+            &vault.categories,
+            &category("groceries/sweets"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            manager.records::<Category>(&vault.categories).unwrap(),
+            [category("groceries"), category("groceries/sweets")]
+        );
+    }
+
+    #[test]
+    fn known_category_not_added_again() {
+        let directory = TestDirectory::new("import-add-known");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::new(CacheLimits::default());
+        add_category_with_parent(&mut manager, &vault.categories, &category("groceries")).unwrap();
+
+        add_category_with_parent(&mut manager, &vault.categories, &category("groceries")).unwrap();
+
+        assert_eq!(
+            manager.records::<Category>(&vault.categories).unwrap(),
+            [category("groceries")]
         );
     }
 
     #[test]
     fn each_decision_saved_before_next_one() {
         let directory = TestDirectory::new("import-saved-each");
-        let paths = paths_in(&directory);
+        let vault = vault_in(&directory);
         let mut manager = FileManager::new(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["rent"]);
 
-        store_until_decider_stops(&mut manager, &paths, vec![rent(), coffee()], &mut decider)
+        store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
             .unwrap();
         std::mem::forget(manager);
 
         let mut reopened = FileManager::new(CacheLimits::default());
         assert_eq!(
             reopened
-                .records::<Transaction>(&paths.transactions)
+                .records::<Transaction>(&december_file(&vault))
                 .unwrap()
                 .len(),
             1

@@ -2,11 +2,15 @@ use inquire::{Select, Text};
 
 use super::Decider;
 use crate::{
-    entries::transaction::{BankTransaction, Category, Decision},
+    entries::transaction::{
+        subcategories_of, top_level_categories, BankTransaction, Category, Decision,
+    },
     errors::KakeboError,
 };
 
 const NEW_CATEGORY: &str = "Add new category";
+const NO_SUBCATEGORY: &str = "No subcategory";
+const NEW_SUBCATEGORY: &str = "Add new subcategory";
 
 pub struct PromptDecider;
 
@@ -29,7 +33,19 @@ impl Decider for PromptDecider {
 }
 
 fn category(categories: &[Category]) -> Result<Option<Category>, KakeboError> {
-    let options: Vec<&str> = categories
+    let Some(chosen) = top_level_category(categories)? else {
+        return Ok(None);
+    };
+    let subcategories = subcategories_of(categories, &chosen);
+    if subcategories.is_empty() {
+        return Ok(Some(chosen));
+    }
+    subcategory(chosen, &subcategories)
+}
+
+fn top_level_category(categories: &[Category]) -> Result<Option<Category>, KakeboError> {
+    let top_level = top_level_categories(categories);
+    let options: Vec<&str> = top_level
         .iter()
         .map(|category| category.0.as_str())
         .chain([NEW_CATEGORY])
@@ -40,9 +56,30 @@ fn category(categories: &[Category]) -> Result<Option<Category>, KakeboError> {
     if selected != NEW_CATEGORY {
         return Ok(Some(Category(selected.to_string())));
     }
-    let new_name = Text::new("New category").prompt_skippable()?;
-    Ok(new_name
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .map(Category))
+    Text::new("New category (or category/subcategory)")
+        .prompt_skippable()?
+        .map(|name| Category::parse(&name))
+        .transpose()
+}
+
+fn subcategory(
+    parent: Category,
+    subcategories: &[Category],
+) -> Result<Option<Category>, KakeboError> {
+    let options: Vec<&str> = [NO_SUBCATEGORY]
+        .into_iter()
+        .chain(subcategories.iter().map(Category::name_within_parent))
+        .chain([NEW_SUBCATEGORY])
+        .collect();
+    let Some(selected) = Select::new("Subcategory", options).prompt_skippable()? else {
+        return Ok(None);
+    };
+    match selected {
+        NO_SUBCATEGORY => Ok(Some(parent)),
+        NEW_SUBCATEGORY => Text::new("New subcategory")
+            .prompt_skippable()?
+            .map(|name| parent.subcategory(&name))
+            .transpose(),
+        existing => Ok(Some(parent.subcategory(existing)?)),
+    }
 }

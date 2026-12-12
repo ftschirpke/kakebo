@@ -4,6 +4,8 @@ use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::errors::KakeboError;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct TransactionId(pub String);
@@ -15,6 +17,56 @@ pub struct AccountId(pub String);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct Category(pub String);
+
+const SUBCATEGORY_SEPARATOR: char = '/';
+const MAX_CATEGORY_LEVELS: usize = 2;
+
+impl Category {
+    pub fn parse(name: &str) -> Result<Self, KakeboError> {
+        let levels: Vec<&str> = name.split(SUBCATEGORY_SEPARATOR).map(str::trim).collect();
+        let is_valid =
+            levels.len() <= MAX_CATEGORY_LEVELS && levels.iter().all(|level| !level.is_empty());
+        if !is_valid {
+            return Err(KakeboError::InvalidArgument(format!(
+                "\"{name}\" is neither \"category\" nor \"category/subcategory\""
+            )));
+        }
+        Ok(Self(levels.join(&SUBCATEGORY_SEPARATOR.to_string())))
+    }
+
+    pub fn parent(&self) -> Option<Category> {
+        self.0
+            .split_once(SUBCATEGORY_SEPARATOR)
+            .map(|(parent, _)| Category(parent.to_string()))
+    }
+
+    pub fn name_within_parent(&self) -> &str {
+        match self.0.split_once(SUBCATEGORY_SEPARATOR) {
+            Some((_, subcategory)) => subcategory,
+            None => &self.0,
+        }
+    }
+
+    pub fn subcategory(&self, name: &str) -> Result<Category, KakeboError> {
+        Category::parse(&format!("{}{SUBCATEGORY_SEPARATOR}{name}", self.0))
+    }
+}
+
+pub fn top_level_categories(categories: &[Category]) -> Vec<Category> {
+    categories
+        .iter()
+        .filter(|category| category.parent().is_none())
+        .cloned()
+        .collect()
+}
+
+pub fn subcategories_of(categories: &[Category], parent: &Category) -> Vec<Category> {
+    categories
+        .iter()
+        .filter(|category| category.parent().as_ref() == Some(parent))
+        .cloned()
+        .collect()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BankTransaction {
@@ -66,6 +118,72 @@ pub struct Transaction {
 mod tests {
     use super::*;
     use crate::test_support::{category, grocery_purchase, undecided_grocery_purchase};
+
+    #[test]
+    fn category_and_subcategory_names_parsed_and_trimmed() {
+        assert_eq!(
+            Category::parse(" groceries ").unwrap(),
+            category("groceries")
+        );
+        assert_eq!(
+            Category::parse("groceries / sweets").unwrap(),
+            category("groceries/sweets")
+        );
+    }
+
+    #[test]
+    fn empty_or_third_level_category_rejected() {
+        for invalid in [
+            "",
+            " ",
+            "groceries/",
+            "/sweets",
+            "groceries/sweets/chocolate",
+        ] {
+            assert!(matches!(
+                Category::parse(invalid),
+                Err(KakeboError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn subcategory_knows_parent_and_own_name() {
+        let sweets = category("groceries").subcategory("sweets").unwrap();
+        assert_eq!(sweets, category("groceries/sweets"));
+        assert_eq!(sweets.parent(), Some(category("groceries")));
+        assert_eq!(sweets.name_within_parent(), "sweets");
+        assert_eq!(category("groceries").parent(), None);
+    }
+
+    #[test]
+    fn subcategory_of_subcategory_rejected() {
+        assert!(category("groceries/sweets")
+            .subcategory("chocolate")
+            .is_err());
+    }
+
+    #[test]
+    fn categories_grouped_by_level() {
+        let categories = [
+            category("groceries"),
+            category("groceries/sweets"),
+            category("restaurant"),
+            category("groceries/vegetables"),
+        ];
+        assert_eq!(
+            top_level_categories(&categories),
+            [category("groceries"), category("restaurant")]
+        );
+        assert_eq!(
+            subcategories_of(&categories, &category("groceries")),
+            [
+                category("groceries/sweets"),
+                category("groceries/vegetables")
+            ]
+        );
+        assert!(subcategories_of(&categories, &category("restaurant")).is_empty());
+    }
 
     #[test]
     fn transaction_survives_jsonl_round_trip() {

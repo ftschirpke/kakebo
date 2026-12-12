@@ -28,9 +28,11 @@ pub enum KakeboError {
     #[error("Line {line}: invalid {column} \"{value}\"")]
     InvalidCsvValue {
         line: u64,
-        column: &'static str,
+        column: String,
         value: String,
     },
+    #[error("CSV file has no column \"{0}\"")]
+    MissingCsvColumn(String),
     #[error("Toml Serialization error: {0}")]
     TomlSerialization(#[from] toml::ser::Error),
     #[error("Toml Deserialization error: {0}")]
