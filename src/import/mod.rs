@@ -14,6 +14,9 @@ use crate::{
 pub mod account_csv;
 pub mod account_format;
 pub mod prompt;
+pub mod suggestion;
+
+use suggestion::{choice_to_remember, suggested_category, RememberedChoice};
 
 const TRANSACTION_ID_BYTES: usize = 8;
 const HASHED_FIELD_SEPARATOR: [u8; 1] = [0];
@@ -43,6 +46,7 @@ pub trait Decider {
         &mut self,
         transaction: &BankTransaction,
         categories: &[Category],
+        suggestion: Option<&Category>,
     ) -> Result<Option<Decision>, KakeboError>;
 }
 
@@ -88,9 +92,18 @@ pub fn store_until_decider_stops(
     let mut stored_count = 0;
     for transaction in undecided {
         let categories = manager.records::<Category>(&vault.categories)?.to_vec();
-        let Some(decision) = decider.decide(&transaction, &categories)? else {
+        let remembered = manager
+            .records::<RememberedChoice>(&vault.remembered_choices)?
+            .to_vec();
+        let suggestion = suggested_category(&remembered, &transaction.counterparty);
+        let Some(decision) = decider.decide(&transaction, &categories, suggestion)? else {
             break;
         };
+        let new_choice =
+            choice_to_remember(&remembered, &transaction.counterparty, &decision.category);
+        if let Some(new_choice) = new_choice {
+            manager.append(&vault.remembered_choices, new_choice)?;
+        }
         add_category_with_parent(manager, &vault.categories, &decision.category)?;
         let month_file = vault.transactions_of_month(transaction.booking_date);
         manager.append(&month_file, transaction.decided(decision))?;
@@ -117,6 +130,7 @@ mod tests {
     struct ScriptedDecider {
         remaining_decisions: VecDeque<Decision>,
         offered_categories: Vec<Vec<Category>>,
+        offered_suggestions: Vec<Option<Category>>,
     }
 
     impl ScriptedDecider {
@@ -130,6 +144,7 @@ mod tests {
                     })
                     .collect(),
                 offered_categories: Vec::new(),
+                offered_suggestions: Vec::new(),
             }
         }
     }
@@ -139,8 +154,10 @@ mod tests {
             &mut self,
             _transaction: &BankTransaction,
             categories: &[Category],
+            suggestion: Option<&Category>,
         ) -> Result<Option<Decision>, KakeboError> {
             self.offered_categories.push(categories.to_vec());
+            self.offered_suggestions.push(suggestion.cloned());
             Ok(self.remaining_decisions.pop_front())
         }
     }
@@ -312,6 +329,33 @@ mod tests {
         assert_eq!(
             manager.records::<Category>(&vault.categories).unwrap(),
             [category("canteen")]
+        );
+    }
+
+    #[test]
+    fn earlier_choice_for_counterparty_suggested_until_changed() {
+        let directory = TestDirectory::new("import-suggestion");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::new(CacheLimits::default());
+        let mut decider = ScriptedDecider::choosing(&["canteen", "restaurant", "canteen"]);
+        let coffee_on =
+            |id: &str, day: i8| bank_transaction(id, Date::constant(2026, 12, day), "Mensa");
+
+        store_until_decider_stops(
+            &mut manager,
+            &vault,
+            vec![coffee_on("a1", 5), coffee_on("a2", 6), coffee_on("a3", 7)],
+            &mut decider,
+        )
+        .unwrap();
+
+        assert_eq!(
+            decider.offered_suggestions,
+            [
+                None,
+                Some(category("canteen")),
+                Some(category("restaurant"))
+            ]
         );
     }
 

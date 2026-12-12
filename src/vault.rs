@@ -5,11 +5,13 @@ use jiff::civil::Date;
 const TRANSACTIONS_DIRECTORY: &str = "transactions";
 const CATEGORIES_FILE: &str = "categories.jsonl";
 const ACCOUNTS_FILE: &str = "accounts.toml";
+const REMEMBERED_CHOICES_FILE: &str = "remembered_choices.jsonl";
 
 pub struct Vault {
     transactions_directory: PathBuf,
     pub categories: PathBuf,
     pub accounts: PathBuf,
+    pub remembered_choices: PathBuf,
 }
 
 impl Vault {
@@ -18,6 +20,7 @@ impl Vault {
             transactions_directory: root.join(TRANSACTIONS_DIRECTORY),
             categories: root.join(CATEGORIES_FILE),
             accounts: root.join(ACCOUNTS_FILE),
+            remembered_choices: root.join(REMEMBERED_CHOICES_FILE),
         }
     }
 
