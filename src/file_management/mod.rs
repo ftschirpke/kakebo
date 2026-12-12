@@ -8,6 +8,8 @@ use std::{
 
 use chrono::NaiveDate;
 
+pub mod jsonl;
+
 use crate::{
     entries::{group_payment, transaction},
     types::Id,

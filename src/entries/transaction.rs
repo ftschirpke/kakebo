@@ -49,7 +49,7 @@ mod tests {
     }
 
     #[test]
-    fn transaction_survives_a_jsonl_round_trip() {
+    fn transaction_survives_jsonl_round_trip() {
         let transaction = grocery_purchase();
         let line = serde_json::to_string(&transaction).unwrap();
         assert!(!line.contains('\n'));
@@ -58,7 +58,7 @@ mod tests {
     }
 
     #[test]
-    fn categorization_serializes_to_one_flat_json_line() {
+    fn categorization_serializes_to_flat_json_line() {
         let categorization = Categorization {
             transaction: grocery_purchase().id,
             category: Category("groceries".to_string()),

@@ -18,6 +18,11 @@ pub enum KakeboError {
     RmpEncode(#[from] rmp_serde::encode::Error),
     #[error("Serde Json error: {0}")]
     SerdeJson(#[from] serde_json::Error),
+    #[error("Invalid JSONL record in line {line_number}: {source}")]
+    JsonlRecord {
+        line_number: usize,
+        source: serde_json::Error,
+    },
     #[error("Toml Serialization error: {0}")]
     TomlSerialization(#[from] toml::ser::Error),
     #[error("Toml Deserialization error: {0}")]
