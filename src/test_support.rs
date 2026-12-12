@@ -1,15 +1,10 @@
-use std::{
-    env::temp_dir,
-    fs::remove_dir_all,
-    path::PathBuf,
-    process,
-};
+use std::{env::temp_dir, fs::remove_dir_all, path::PathBuf, process};
 
 use jiff::civil::Date;
 use rust_decimal::Decimal;
 
 use crate::entries::transaction::{
-    AccountId, Categorization, Category, Transaction, TransactionId,
+    AccountId, BankTransaction, Category, Decision, Transaction, TransactionId,
 };
 
 pub struct TestDirectory {
@@ -33,22 +28,29 @@ impl Drop for TestDirectory {
     }
 }
 
-pub fn categorization(transaction: &str, category: &str) -> Categorization {
-    Categorization {
-        transaction: TransactionId(transaction.to_string()),
-        category: Category(category.to_string()),
+pub fn category(name: &str) -> Category {
+    Category(name.to_string())
+}
+
+pub fn bank_transaction(id: &str, booking_date: Date, counterparty: &str) -> BankTransaction {
+    BankTransaction {
+        id: TransactionId(id.to_string()),
+        account: AccountId("giro".to_string()),
+        booking_date,
+        amount: Decimal::new(-4250, 2),
+        counterparty: counterparty.to_string(),
+        purpose: "Kartenzahlung\n11.12. 18:03".to_string(),
+        raw_csv_row: format!("{booking_date};{counterparty};-42,50"),
     }
 }
 
+pub fn undecided_grocery_purchase() -> BankTransaction {
+    bank_transaction("3f9a1c", Date::constant(2026, 12, 11), "REWE Markt GmbH")
+}
+
 pub fn grocery_purchase() -> Transaction {
-    Transaction {
-        id: TransactionId("3f9a1c".to_string()),
-        account: AccountId("giro".to_string()),
-        booking_date: Date::constant(2026, 12, 11),
-        amount: Decimal::new(-4250, 2),
-        counterparty: "REWE Markt GmbH".to_string(),
-        purpose: "Kartenzahlung\n11.12. 18:03".to_string(),
-        raw_csv_row: "11.12.2026;REWE Markt GmbH;\"Kartenzahlung\n11.12. 18:03\";-42,50"
-            .to_string(),
-    }
+    undecided_grocery_purchase().decided(Decision {
+        category: category("groceries"),
+        note: None,
+    })
 }

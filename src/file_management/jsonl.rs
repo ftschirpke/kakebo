@@ -4,10 +4,7 @@ use serde::{de::DeserializeOwned, Serialize};
 
 use crate::errors::KakeboError;
 
-pub fn write_record<W: Write, T: Serialize>(
-    writer: &mut W,
-    record: &T,
-) -> Result<(), KakeboError> {
+pub fn write_record<W: Write, T: Serialize>(writer: &mut W, record: &T) -> Result<(), KakeboError> {
     serde_json::to_writer(&mut *writer, record)?;
     writer.write_all(b"\n")?;
     Ok(())
@@ -40,44 +37,34 @@ pub fn read_records<R: BufRead, T: DeserializeOwned>(reader: R) -> Result<Vec<T>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{entries::transaction::Categorization, test_support::categorization};
+    use crate::{entries::transaction::Category, test_support::category};
 
     #[test]
     fn records_survive_round_trip() {
-        let written = vec![
-            categorization("3f9a1c", "groceries"),
-            categorization("77b0e2", "restaurant"),
-        ];
+        let written = vec![category("groceries"), category("restaurant")];
         let serialized = serialize_records(&written).unwrap();
-        let read: Vec<Categorization> = read_records(serialized.as_slice()).unwrap();
+        let read: Vec<Category> = read_records(serialized.as_slice()).unwrap();
         assert_eq!(read, written);
     }
 
     #[test]
     fn each_record_on_own_line() {
-        let records = [
-            categorization("3f9a1c", "groceries"),
-            categorization("77b0e2", "restaurant"),
-        ];
+        let records = [category("groceries"), category("restaurant")];
         let serialized = String::from_utf8(serialize_records(&records).unwrap()).unwrap();
-        assert_eq!(
-            serialized,
-            "{\"transaction\":\"3f9a1c\",\"category\":\"groceries\"}\n\
-             {\"transaction\":\"77b0e2\",\"category\":\"restaurant\"}\n"
-        );
+        assert_eq!(serialized, "\"groceries\"\n\"restaurant\"\n");
     }
 
     #[test]
     fn blank_lines_skipped() {
-        let text = "\n{\"transaction\":\"3f9a1c\",\"category\":\"groceries\"}\n\n";
-        let read: Vec<Categorization> = read_records(text.as_bytes()).unwrap();
-        assert_eq!(read, vec![categorization("3f9a1c", "groceries")]);
+        let text = "\n\"groceries\"\n\n";
+        let read: Vec<Category> = read_records(text.as_bytes()).unwrap();
+        assert_eq!(read, vec![category("groceries")]);
     }
 
     #[test]
     fn malformed_line_reported_with_line_number() {
-        let text = "{\"transaction\":\"3f9a1c\",\"category\":\"groceries\"}\n\n{not json}\n";
-        let read: Result<Vec<Categorization>, _> = read_records(text.as_bytes());
+        let text = "\"groceries\"\n\n{not json}\n";
+        let read: Result<Vec<Category>, _> = read_records(text.as_bytes());
         assert!(matches!(
             read,
             Err(KakeboError::JsonlRecord { line_number: 3, .. })

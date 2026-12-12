@@ -23,6 +23,14 @@ pub enum KakeboError {
         line_number: usize,
         source: serde_json::Error,
     },
+    #[error("CSV error: {0}")]
+    Csv(#[from] csv::Error),
+    #[error("Line {line}: invalid {column} \"{value}\"")]
+    InvalidCsvValue {
+        line: u64,
+        column: &'static str,
+        value: String,
+    },
     #[error("Toml Serialization error: {0}")]
     TomlSerialization(#[from] toml::ser::Error),
     #[error("Toml Deserialization error: {0}")]

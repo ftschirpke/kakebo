@@ -230,8 +230,8 @@ impl Drop for FileManager {
 mod tests {
     use super::*;
     use crate::{
-        entries::transaction::{Categorization, Transaction},
-        test_support::{categorization, grocery_purchase, TestDirectory},
+        entries::transaction::{Category, Transaction},
+        test_support::{category, grocery_purchase, TestDirectory},
     };
 
     const UNLIMITED_BYTES: u64 = u64::MAX;
@@ -253,19 +253,12 @@ mod tests {
         let path = directory.file("categorizations.jsonl");
         let mut manager = FileManager::new(CacheLimits::default());
 
-        manager
-            .append(&path, categorization("3f9a1c", "groceries"))
-            .unwrap();
-        manager
-            .append(&path, categorization("77b0e2", "restaurant"))
-            .unwrap();
+        manager.append(&path, category("groceries")).unwrap();
+        manager.append(&path, category("restaurant")).unwrap();
 
         assert_eq!(
-            manager.records::<Categorization>(&path).unwrap(),
-            [
-                categorization("3f9a1c", "groceries"),
-                categorization("77b0e2", "restaurant")
-            ]
+            manager.records::<Category>(&path).unwrap(),
+            [category("groceries"), category("restaurant")]
         );
     }
 
@@ -289,7 +282,7 @@ mod tests {
         let path = directory.file("categorizations.jsonl");
         let mut manager = FileManager::new(CacheLimits::default());
 
-        assert!(manager.records::<Categorization>(&path).unwrap().is_empty());
+        assert!(manager.records::<Category>(&path).unwrap().is_empty());
         drop(manager);
 
         assert!(!path.exists());
@@ -301,16 +294,11 @@ mod tests {
         let path = directory.file("categorizations.jsonl");
         let mut manager = FileManager::new(CacheLimits::default());
 
-        manager
-            .append(&path, categorization("3f9a1c", "groceries"))
-            .unwrap();
+        manager.append(&path, category("groceries")).unwrap();
         assert!(!path.exists());
         manager.save_all().unwrap();
 
-        assert_eq!(
-            records_on_disk::<Categorization>(&path),
-            [categorization("3f9a1c", "groceries")]
-        );
+        assert_eq!(records_on_disk::<Category>(&path), [category("groceries")]);
     }
 
     #[test]
@@ -319,21 +307,14 @@ mod tests {
         let path = directory.file("nested/categorizations.jsonl");
         let mut manager = FileManager::new(CacheLimits::default());
 
-        manager
-            .append(&path, categorization("3f9a1c", "groceries"))
-            .unwrap();
+        manager.append(&path, category("groceries")).unwrap();
         manager.save_all().unwrap();
-        manager
-            .append(&path, categorization("77b0e2", "restaurant"))
-            .unwrap();
+        manager.append(&path, category("restaurant")).unwrap();
         manager.save_all().unwrap();
 
         assert_eq!(
-            records_on_disk::<Categorization>(&path),
-            [
-                categorization("3f9a1c", "groceries"),
-                categorization("77b0e2", "restaurant")
-            ]
+            records_on_disk::<Category>(&path),
+            [category("groceries"), category("restaurant")]
         );
         let files_in_directory = fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(files_in_directory, 1);
@@ -345,15 +326,10 @@ mod tests {
         let path = directory.file("categorizations.jsonl");
         let mut manager = FileManager::new(CacheLimits::default());
 
-        manager
-            .append(&path, categorization("3f9a1c", "groceries"))
-            .unwrap();
+        manager.append(&path, category("groceries")).unwrap();
         drop(manager);
 
-        assert_eq!(
-            records_on_disk::<Categorization>(&path),
-            [categorization("3f9a1c", "groceries")]
-        );
+        assert_eq!(records_on_disk::<Category>(&path), [category("groceries")]);
     }
 
     #[test]
@@ -366,16 +342,10 @@ mod tests {
         );
         let mut manager = manager_with_max_open_files(2);
 
-        manager
-            .append(&first, categorization("3f9a1c", "groceries"))
-            .unwrap();
-        manager
-            .append(&second, categorization("77b0e2", "restaurant"))
-            .unwrap();
-        manager.records::<Categorization>(&first).unwrap();
-        manager
-            .append(&third, categorization("c41d09", "hobby"))
-            .unwrap();
+        manager.append(&first, category("groceries")).unwrap();
+        manager.append(&second, category("restaurant")).unwrap();
+        manager.records::<Category>(&first).unwrap();
+        manager.append(&third, category("hobby")).unwrap();
 
         assert!(manager.is_open(&first));
         assert!(!manager.is_open(&second));
@@ -385,19 +355,20 @@ mod tests {
     #[test]
     fn least_recently_used_file_closed_at_byte_limit() {
         let directory = TestDirectory::new("manager-byte-limit");
-        let (first, second) = (directory.file("first.jsonl"), directory.file("second.jsonl"));
-        let stored = jsonl::serialize_records(&[categorization("3f9a1c", "groceries")]).unwrap();
+        let (first, second) = (
+            directory.file("first.jsonl"),
+            directory.file("second.jsonl"),
+        );
+        let stored = jsonl::serialize_records(&[category("groceries")]).unwrap();
         write_atomically(&first, &stored).unwrap();
         let mut manager = FileManager::new(CacheLimits {
             max_open_file_count: DEFAULT_MAX_OPEN_FILE_COUNT,
             max_open_bytes: stored.len() as u64,
         });
 
-        manager.records::<Categorization>(&first).unwrap();
+        manager.records::<Category>(&first).unwrap();
         assert!(manager.is_open(&first));
-        manager
-            .append(&second, categorization("c41d09", "groceries"))
-            .unwrap();
+        manager.append(&second, category("hobby")).unwrap();
 
         assert!(!manager.is_open(&first));
         assert!(manager.is_open(&second));
@@ -412,9 +383,7 @@ mod tests {
             max_open_bytes: 1,
         });
 
-        manager
-            .append(&path, categorization("3f9a1c", "groceries"))
-            .unwrap();
+        manager.append(&path, category("groceries")).unwrap();
 
         assert!(manager.is_open(&path));
     }
@@ -422,20 +391,19 @@ mod tests {
     #[test]
     fn closed_file_saved_and_reloaded() {
         let directory = TestDirectory::new("manager-reload");
-        let (first, second) = (directory.file("first.jsonl"), directory.file("second.jsonl"));
+        let (first, second) = (
+            directory.file("first.jsonl"),
+            directory.file("second.jsonl"),
+        );
         let mut manager = manager_with_max_open_files(1);
 
-        manager
-            .append(&first, categorization("3f9a1c", "groceries"))
-            .unwrap();
-        manager
-            .append(&second, categorization("77b0e2", "restaurant"))
-            .unwrap();
+        manager.append(&first, category("groceries")).unwrap();
+        manager.append(&second, category("restaurant")).unwrap();
         assert!(!manager.is_open(&first));
 
         assert_eq!(
-            manager.records::<Categorization>(&first).unwrap(),
-            [categorization("3f9a1c", "groceries")]
+            manager.records::<Category>(&first).unwrap(),
+            [category("groceries")]
         );
     }
 
@@ -444,17 +412,12 @@ mod tests {
         let directory = TestDirectory::new("manager-type-mismatch");
         let path = directory.file("categorizations.jsonl");
         let mut manager = FileManager::new(CacheLimits::default());
-        manager
-            .append(&path, categorization("3f9a1c", "groceries"))
-            .unwrap();
+        manager.append(&path, category("groceries")).unwrap();
 
         let appended = manager.append(&path, grocery_purchase());
         manager.save_all().unwrap();
 
         assert!(matches!(appended, Err(KakeboError::InvalidArgument(_))));
-        assert_eq!(
-            records_on_disk::<Categorization>(&path),
-            [categorization("3f9a1c", "groceries")]
-        );
+        assert_eq!(records_on_disk::<Category>(&path), [category("groceries")]);
     }
 }
