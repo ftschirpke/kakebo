@@ -1,8 +1,4 @@
-use std::{
-    fs::{create_dir_all, File, OpenOptions},
-    io::{BufRead, BufReader, BufWriter, ErrorKind, Write},
-    path::Path,
-};
+use std::io::{BufRead, Write};
 
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -15,6 +11,14 @@ pub fn write_record<W: Write, T: Serialize>(
     serde_json::to_writer(&mut *writer, record)?;
     writer.write_all(b"\n")?;
     Ok(())
+}
+
+pub fn serialize_records<T: Serialize>(records: &[T]) -> Result<Vec<u8>, KakeboError> {
+    let mut serialized = Vec::new();
+    for record in records {
+        write_record(&mut serialized, record)?;
+    }
+    Ok(serialized)
 }
 
 pub fn read_records<R: BufRead, T: DeserializeOwned>(reader: R) -> Result<Vec<T>, KakeboError> {
@@ -33,57 +37,34 @@ pub fn read_records<R: BufRead, T: DeserializeOwned>(reader: R) -> Result<Vec<T>
     Ok(records)
 }
 
-pub fn append_records<T: Serialize>(path: &Path, records: &[T]) -> Result<(), KakeboError> {
-    if let Some(directory) = path.parent() {
-        create_dir_all(directory)?;
-    }
-    let file = OpenOptions::new().append(true).create(true).open(path)?;
-    let mut writer = BufWriter::new(file);
-    for record in records {
-        write_record(&mut writer, record)?;
-    }
-    writer.flush()?;
-    Ok(())
-}
-
-pub fn load_records<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, KakeboError> {
-    match File::open(path) {
-        Ok(file) => read_records(BufReader::new(file)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{env::temp_dir, fs::remove_dir_all, path::PathBuf, process};
-
     use super::*;
-    use crate::entries::transaction::{Categorization, Category, TransactionId};
-
-    fn categorization(transaction: &str, category: &str) -> Categorization {
-        Categorization {
-            transaction: TransactionId(transaction.to_string()),
-            category: Category(category.to_string()),
-        }
-    }
-
-    fn unique_test_directory(test_name: &str) -> PathBuf {
-        temp_dir().join(format!("kakebo-{}-{test_name}", process::id()))
-    }
+    use crate::{entries::transaction::Categorization, test_support::categorization};
 
     #[test]
-    fn records_survive_in_memory_round_trip() {
+    fn records_survive_round_trip() {
         let written = vec![
             categorization("3f9a1c", "groceries"),
             categorization("77b0e2", "restaurant"),
         ];
-        let mut buffer = Vec::new();
-        for record in &written {
-            write_record(&mut buffer, record).unwrap();
-        }
-        let read: Vec<Categorization> = read_records(buffer.as_slice()).unwrap();
+        let serialized = serialize_records(&written).unwrap();
+        let read: Vec<Categorization> = read_records(serialized.as_slice()).unwrap();
         assert_eq!(read, written);
+    }
+
+    #[test]
+    fn each_record_on_own_line() {
+        let records = [
+            categorization("3f9a1c", "groceries"),
+            categorization("77b0e2", "restaurant"),
+        ];
+        let serialized = String::from_utf8(serialize_records(&records).unwrap()).unwrap();
+        assert_eq!(
+            serialized,
+            "{\"transaction\":\"3f9a1c\",\"category\":\"groceries\"}\n\
+             {\"transaction\":\"77b0e2\",\"category\":\"restaurant\"}\n"
+        );
     }
 
     #[test]
@@ -101,27 +82,5 @@ mod tests {
             read,
             Err(KakeboError::JsonlRecord { line_number: 3, .. })
         ));
-    }
-
-    #[test]
-    fn missing_file_holds_no_records() {
-        let path = unique_test_directory("missing").join("categorizations.jsonl");
-        let read: Vec<Categorization> = load_records(&path).unwrap();
-        assert!(read.is_empty());
-    }
-
-    #[test]
-    fn appending_twice_keeps_earlier_records() {
-        let directory = unique_test_directory("append");
-        let path = directory.join("nested").join("categorizations.jsonl");
-        let first = categorization("3f9a1c", "groceries");
-        let second = categorization("77b0e2", "restaurant");
-
-        append_records(&path, std::slice::from_ref(&first)).unwrap();
-        append_records(&path, std::slice::from_ref(&second)).unwrap();
-        let read: Vec<Categorization> = load_records(&path).unwrap();
-        remove_dir_all(&directory).unwrap();
-
-        assert_eq!(read, vec![first, second]);
     }
 }

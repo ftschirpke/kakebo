@@ -34,19 +34,7 @@ pub struct Categorization {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn grocery_purchase() -> Transaction {
-        Transaction {
-            id: TransactionId("3f9a1c".to_string()),
-            account: AccountId("giro".to_string()),
-            booking_date: Date::constant(2026, 12, 11),
-            amount: Decimal::new(-4250, 2),
-            counterparty: "REWE Markt GmbH".to_string(),
-            purpose: "Kartenzahlung\n11.12. 18:03".to_string(),
-            raw_csv_row: "11.12.2026;REWE Markt GmbH;\"Kartenzahlung\n11.12. 18:03\";-42,50"
-                .to_string(),
-        }
-    }
+    use crate::test_support::{categorization, grocery_purchase};
 
     #[test]
     fn transaction_survives_jsonl_round_trip() {
@@ -59,10 +47,7 @@ mod tests {
 
     #[test]
     fn categorization_serializes_to_flat_json_line() {
-        let categorization = Categorization {
-            transaction: grocery_purchase().id,
-            category: Category("groceries".to_string()),
-        };
+        let categorization = categorization("3f9a1c", "groceries");
         let line = serde_json::to_string(&categorization).unwrap();
         assert_eq!(line, r#"{"transaction":"3f9a1c","category":"groceries"}"#);
         let parsed: Categorization = serde_json::from_str(&line).unwrap();

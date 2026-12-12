@@ -30,6 +30,8 @@ use v1_expenses::{
 mod entries;
 mod errors;
 mod file_management;
+#[cfg(test)]
+mod test_support;
 mod types;
 mod v1_expenses;
 
