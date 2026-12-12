@@ -20,7 +20,9 @@ use serde_json::to_writer;
 use walkdir::WalkDir;
 
 use self::errors::KakeboError;
-use file_management::file_writer_from_naive_date;
+use entries::transaction::AccountId;
+use file_management::{file_writer_from_naive_date, CacheLimits, FileManager};
+use import::{prompt::PromptDecider, StoragePaths};
 use types::Id;
 use v1_expenses::{
     advancement::Advancement, debt::Debt, group_expense::GroupExpense,
@@ -30,6 +32,7 @@ use v1_expenses::{
 mod entries;
 mod errors;
 mod file_management;
+mod import;
 #[cfg(test)]
 mod test_support;
 mod types;
@@ -883,8 +886,53 @@ fn v1_run() -> Result<(), KakeboError> {
     write_file(path, &expenses)
 }
 
+const TESTING_DIRECTORY: &str = "testing-dir";
+const TRANSACTIONS_FILE: &str = "transactions.jsonl";
+const CATEGORIES_FILE: &str = "categories.jsonl";
+
+#[derive(Parser, Debug)]
+#[command(version, about, long_about = None)]
+struct V2Args {
+    #[command(subcommand)]
+    command: V2Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum V2Command {
+    Import { account: String, bank_csv: PathBuf },
+}
+
 fn v2_run() -> Result<(), KakeboError> {
-    Ok(())
+    let args = V2Args::parse();
+    let mut manager = FileManager::new(CacheLimits::default());
+    match args.command {
+        V2Command::Import { account, bank_csv } => {
+            let parsed = import::bank_csv::parse(&AccountId(account), &std::fs::read(bank_csv)?)?;
+            let parsed_count = parsed.len();
+            let paths = StoragePaths {
+                transactions: Path::new(TESTING_DIRECTORY).join(TRANSACTIONS_FILE),
+                categories: Path::new(TESTING_DIRECTORY).join(CATEGORIES_FILE),
+            };
+            let undecided =
+                import::not_yet_stored_oldest_first(&mut manager, &paths.transactions, parsed)?;
+            let undecided_count = undecided.len();
+            println!(
+                "{} already stored, {undecided_count} to decide. Esc stops.",
+                parsed_count - undecided_count
+            );
+            let stored_count = import::store_until_decider_stops(
+                &mut manager,
+                &paths,
+                undecided,
+                &mut PromptDecider,
+            )?;
+            println!(
+                "\nStored {stored_count}, {} left for next time.",
+                undecided_count - stored_count
+            );
+        }
+    }
+    manager.save_all()
 }
 
 fn main() -> ExitCode {
