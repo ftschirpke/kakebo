@@ -119,8 +119,31 @@ fn parse_amount(value: &str, line: u64) -> Result<Decimal, KakeboError> {
 mod tests {
     use super::*;
 
-    const HEADER: &str = "\"Auftragskonto\";\"Buchungstag\";\"Valutadatum\";\"Buchungstext\";\"Verwendungszweck\";\"Glaeubiger ID\";\"Mandatsreferenz\";\"Kundenreferenz (End-to-End)\";\"Sammlerreferenz\";\"Lastschrift Ursprungsbetrag\";\"Auslagenersatz Ruecklastschrift\";\"Beguenstigter/Zahlungspflichtiger\";\"Kontonummer/IBAN\";\"BIC (SWIFT-Code)\";\"Betrag\";\"Waehrung\";\"Info\"";
+    const COLUMNS: [&str; 17] = [
+        "Auftragskonto",
+        "Buchungstag",
+        "Valutadatum",
+        "Buchungstext",
+        "Verwendungszweck",
+        "Glaeubiger ID",
+        "Mandatsreferenz",
+        "Kundenreferenz (End-to-End)",
+        "Sammlerreferenz",
+        "Lastschrift Ursprungsbetrag",
+        "Auslagenersatz Ruecklastschrift",
+        "Beguenstigter/Zahlungspflichtiger",
+        "Kontonummer/IBAN",
+        "BIC (SWIFT-Code)",
+        "Betrag",
+        "Waehrung",
+        "Info",
+    ];
     const BOOKED: &str = "Umsatz gebucht";
+
+    fn quoted_csv_line(fields: &[&str]) -> String {
+        let quoted: Vec<String> = fields.iter().map(|field| format!("\"{field}\"")).collect();
+        quoted.join(";")
+    }
 
     fn giro() -> AccountId {
         AccountId("giro".to_string())
@@ -133,13 +156,30 @@ mod tests {
         amount: &str,
         info: &str,
     ) -> String {
-        format!(
-            "\"DE00123\";\"{booking_date}\";\"{booking_date}\";\"KARTENZAHLUNG\";\"{purpose}\";\"\";\"\";\"\";\"\";\"\";\"\";\"{counterparty}\";\"DE00999\";\"BIC\";\"{amount}\";\"EUR\";\"{info}\""
-        )
+        quoted_csv_line(&[
+            "DE00123",
+            booking_date,
+            booking_date,
+            "KARTENZAHLUNG",
+            purpose,
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            counterparty,
+            "DE00999",
+            "BIC",
+            amount,
+            "EUR",
+            info,
+        ])
     }
 
     fn csv_of(rows: &[String]) -> Vec<u8> {
-        format!("{HEADER}\n{}\n", rows.join("\n")).into_bytes()
+        let header = quoted_csv_line(&COLUMNS);
+        format!("{header}\n{}\n", rows.join("\n")).into_bytes()
     }
 
     #[test]
