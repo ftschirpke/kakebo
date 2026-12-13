@@ -24,6 +24,7 @@ const NEW_CATEGORY: &str = "Add new category";
 const NO_SUBCATEGORY: &str = "No subcategory";
 const NEW_SUBCATEGORY: &str = "Add new subcategory";
 const SPLIT: &str = "Split across subcategories";
+const SUM_SIGN: char = '+';
 const PAID_FOR_GROUP: &str = "Group payment (paid for others)";
 const REPAID_BY_PERSON: &str = "Repayment of group payment";
 const TRANSFER: &str = "Transfer between own accounts";
@@ -85,14 +86,17 @@ fn categorized(pick: CategoryPick, row: &Row) -> Result<Option<Outcome>, KakeboE
 }
 
 fn typed_part_amount(answer: &str, rest: Decimal) -> Option<Decimal> {
-    let typed: Decimal = answer.trim().replace(',', ".").parse().ok()?;
+    let mut typed = Decimal::ZERO;
+    for summand in answer.replace(',', ".").split(SUM_SIGN) {
+        typed += summand.trim().parse::<Decimal>().ok()?;
+    }
     let fits = typed > Decimal::ZERO && typed <= rest;
     fits.then_some(typed)
 }
 
 fn part_amount(rest: Decimal) -> Result<Option<Decimal>, KakeboError> {
     loop {
-        let question = format!("Amount (up to {rest})");
+        let question = format!("Amount (up to {rest}, sums like 1,99+2,49 work)");
         let Some(answer) = Text::new(&question).prompt_skippable()? else {
             return Ok(None);
         };
@@ -142,26 +146,46 @@ fn split_parts(main: &Category, row: &Row) -> Result<Option<Vec<Part>>, KakeboEr
     loop {
         let rest = rest_outside_parts(bank_amount, &parts).abs();
         let done = format!("Done ({rest} stays on {})", main.0);
-        let is_used = |category: &Category| parts.iter().any(|part| part.category == *category);
-        let unused: Vec<Category> = subcategories
-            .iter()
-            .filter(|subcategory| !is_used(subcategory))
-            .cloned()
-            .collect();
-        let category = match part_category(main, &unused, &done)? {
+        if !parts.is_empty() {
+            println!("{}", parts_so_far(&parts));
+        }
+        let category = match part_category(main, &subcategories, &done)? {
             None => return Ok(None),
             Some(PartPick::Done) => return Ok(Some(parts)),
             Some(PartPick::Again) => continue,
             Some(PartPick::Subcategory(category)) => category,
         };
-        if is_used(&category) {
-            println!("{} already has a part.", category.0);
-            continue;
-        }
         if let Some(typed) = part_amount(rest)? {
-            parts.push(Part::of_typed_amount(category, typed, bank_amount));
+            add_to_parts(
+                &mut parts,
+                Part::of_typed_amount(category, typed, bank_amount),
+            );
         }
     }
+}
+
+fn add_to_parts(parts: &mut Vec<Part>, added: Part) {
+    match parts
+        .iter_mut()
+        .find(|part| part.category == added.category)
+    {
+        Some(part_of_same_category) => part_of_same_category.amount += added.amount,
+        None => parts.push(added),
+    }
+}
+
+fn parts_so_far(parts: &[Part]) -> String {
+    let amounts: Vec<String> = parts
+        .iter()
+        .map(|part| {
+            format!(
+                "{} {}",
+                part.category.name_within_parent(),
+                part.amount.abs()
+            )
+        })
+        .collect();
+    amounts.join(", ")
 }
 
 fn candidate_label(candidate: &PaymentCandidate) -> String {
@@ -481,6 +505,40 @@ mod tests {
         assert_eq!(typed_part_amount("0", rest), None);
         assert_eq!(typed_part_amount("-3", rest), None);
         assert_eq!(typed_part_amount("abc", rest), None);
+    }
+
+    #[test]
+    fn typed_sum_added_up() {
+        let rest = Decimal::new(4250, 2);
+
+        assert_eq!(
+            typed_part_amount("1,99 + 2.49+0,89", rest),
+            Some(Decimal::new(537, 2))
+        );
+        assert_eq!(typed_part_amount("40+2,51", rest), None);
+        assert_eq!(typed_part_amount("1,99+", rest), None);
+        assert_eq!(typed_part_amount("1,99+x", rest), None);
+    }
+
+    #[test]
+    fn part_of_same_subcategory_added_to_earlier_one() {
+        let bank_amount = Decimal::new(-4250, 2);
+        let typed = |subcategory: &str, cents: i64| {
+            Part::of_typed_amount(
+                Category(subcategory.to_string()),
+                Decimal::new(cents, 2),
+                bank_amount,
+            )
+        };
+        let mut parts = Vec::new();
+
+        add_to_parts(&mut parts, typed("groceries/fruit", 199));
+        add_to_parts(&mut parts, typed("groceries/sweets", 120));
+        add_to_parts(&mut parts, typed("groceries/fruit", 249));
+
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].amount, Decimal::new(-448, 2));
+        assert_eq!(parts_so_far(&parts), "fruit 4.48, sweets 1.20");
     }
 
     #[test]
