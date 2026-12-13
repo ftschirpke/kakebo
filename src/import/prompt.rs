@@ -149,7 +149,8 @@ fn split_parts(main: &Category, row: &Row) -> Result<Option<Vec<Part>>, KakeboEr
         if !parts.is_empty() {
             println!("{}", parts_so_far(&parts));
         }
-        let category = match part_category(main, &subcategories, &done)? {
+        let offered = with_categories_of_parts(&subcategories, &parts);
+        let category = match part_category(main, &offered, &done)? {
             None => return Ok(None),
             Some(PartPick::Done) => return Ok(Some(parts)),
             Some(PartPick::Again) => continue,
@@ -162,6 +163,18 @@ fn split_parts(main: &Category, row: &Row) -> Result<Option<Vec<Part>>, KakeboEr
             );
         }
     }
+}
+
+fn with_categories_of_parts(stored_subcategories: &[Category], parts: &[Part]) -> Vec<Category> {
+    let added_in_split = parts
+        .iter()
+        .map(|part| &part.category)
+        .filter(|category| !stored_subcategories.contains(category));
+    stored_subcategories
+        .iter()
+        .chain(added_in_split)
+        .cloned()
+        .collect()
 }
 
 fn add_to_parts(parts: &mut Vec<Part>, added: Part) {
@@ -539,6 +552,22 @@ mod tests {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].amount, Decimal::new(-448, 2));
         assert_eq!(parts_so_far(&parts), "fruit 4.48, sweets 1.20");
+    }
+
+    #[test]
+    fn subcategory_added_in_split_offered_again() {
+        let named = |name: &str| Category(name.to_string());
+        let stored = [named("groceries/fruit")];
+        let part_of = |name: &str| Part {
+            category: named(name),
+            amount: Decimal::new(-100, 2),
+        };
+        let parts = [part_of("groceries/fruit"), part_of("groceries/drinks")];
+
+        assert_eq!(
+            with_categories_of_parts(&stored, &parts),
+            [named("groceries/fruit"), named("groceries/drinks")]
+        );
     }
 
     #[test]
