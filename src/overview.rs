@@ -14,6 +14,11 @@ use crate::{
 const NO_SUBCATEGORY_LABEL: &str = "(no subcategory)";
 const SUBCATEGORY_INDENTATION: &str = "  ";
 const BAR_CHARACTER: &str = "█";
+const EIGHTHS_PER_CHARACTER: usize = 8;
+const PARTIAL_BAR_CHARACTERS: [&str; EIGHTHS_PER_CHARACTER] =
+    ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+const SHOWN_PERCENT_DECIMAL_PLACES: u32 = 1;
+const PERCENT_WIDTH: usize = 5;
 const LONGEST_BAR_WIDTH: usize = 30;
 const MONTH_HEADING_FORMAT: &str = "%B %Y";
 const SHOWN_DECIMAL_PLACES: u32 = 2;
@@ -148,7 +153,14 @@ impl MonthlyOverview {
 struct Row {
     label: String,
     spent: Decimal,
-    percent_of_all_spending: Option<Decimal>,
+    percent_of_all_spending: Decimal,
+}
+
+fn percent_of(spent: Decimal, all_spending: Decimal) -> Decimal {
+    if all_spending.is_zero() {
+        return Decimal::ZERO;
+    }
+    (spent / all_spending * PERCENT).round_dp(SHOWN_PERCENT_DECIMAL_PLACES)
 }
 
 fn money(amount: Decimal) -> String {
@@ -163,11 +175,17 @@ fn bar(spent: Decimal, largest_spent: Decimal) -> String {
     if spent <= Decimal::ZERO || largest_spent <= Decimal::ZERO {
         return String::new();
     }
-    let width = (spent / largest_spent * Decimal::from(LONGEST_BAR_WIDTH))
+    let longest_bar_in_eighths = LONGEST_BAR_WIDTH * EIGHTHS_PER_CHARACTER;
+    let eighths = (spent / largest_spent * Decimal::from(longest_bar_in_eighths))
         .round()
         .to_usize()
-        .unwrap_or(LONGEST_BAR_WIDTH);
-    BAR_CHARACTER.repeat(width)
+        .unwrap_or(longest_bar_in_eighths)
+        .max(1);
+    let full_characters = BAR_CHARACTER.repeat(eighths / EIGHTHS_PER_CHARACTER);
+    format!(
+        "{full_characters}{}",
+        PARTIAL_BAR_CHARACTERS[eighths % EIGHTHS_PER_CHARACTER]
+    )
 }
 
 fn rows(overview: &MonthlyOverview) -> Vec<Row> {
@@ -176,13 +194,13 @@ fn rows(overview: &MonthlyOverview) -> Vec<Row> {
         rows.push(Row {
             label: spending.category.0.clone(),
             spent: spending.spent,
-            percent_of_all_spending: Some((spending.spent / overview.spent * PERCENT).round()),
+            percent_of_all_spending: percent_of(spending.spent, overview.spent),
         });
         for (subcategory, spent) in &spending.spent_by_subcategory {
             rows.push(Row {
                 label: format!("{SUBCATEGORY_INDENTATION}{subcategory}"),
                 spent: *spent,
-                percent_of_all_spending: None,
+                percent_of_all_spending: percent_of(*spent, overview.spent),
             });
         }
     }
@@ -232,14 +250,15 @@ pub fn render(day_in_month: Date, overview: &MonthlyOverview) -> String {
     for row in rows {
         let amount = money(row.spent);
         let bar = bar(row.spent, largest_spent);
-        let line = match row.percent_of_all_spending {
-            Some(percent) => format!(
-                "{:<label_width$}  {amount:>amount_width$}  {bar:<LONGEST_BAR_WIDTH$}  {percent:>3} %",
-                row.label
-            ),
-            None => format!("{:<label_width$}  {amount:>amount_width$}  {bar}", row.label),
-        };
-        lines.push(line.trim_end().to_string());
+        let percent = format!(
+            "{:.places$}",
+            row.percent_of_all_spending,
+            places = SHOWN_PERCENT_DECIMAL_PLACES as usize
+        );
+        lines.push(format!(
+            "{:<label_width$}  {amount:>amount_width$}  {percent:>PERCENT_WIDTH$} %  {bar}",
+            row.label
+        ));
     }
     lines.join("\n")
 }
@@ -466,18 +485,25 @@ mod tests {
         let expected = [
             "December 2026   6 transactions   spent 720.00   income 2000.00".to_string(),
             String::new(),
-            format!("rent                600.00  {}   83 %", bar_of(30)),
-            format!(
-                "groceries           120.00  {}{}   17 %",
-                bar_of(6),
-                " ".repeat(24)
-            ),
-            format!("  (no subcategory)   60.00  {}", bar_of(3)),
-            format!("  sweets             40.00  {}", bar_of(2)),
-            format!("  vegetables         20.00  {}", bar_of(1)),
+            format!("rent                600.00   83.3 %  {}", bar_of(30)),
+            format!("groceries           120.00   16.7 %  {}", bar_of(6)),
+            format!("  (no subcategory)   60.00    8.3 %  {}", bar_of(3)),
+            format!("  sweets             40.00    5.6 %  {}", bar_of(2)),
+            format!("  vegetables         20.00    2.8 %  {}", bar_of(1)),
         ]
         .join("\n");
 
         assert_eq!(render(DECEMBER, &overview), expected);
+    }
+
+    #[test]
+    fn bar_drawn_in_eighths_of_character() {
+        let largest = euros(240);
+
+        assert_eq!(bar(euros(240), largest), BAR_CHARACTER.repeat(30));
+        assert_eq!(bar(euros(4), largest), "▌");
+        assert_eq!(bar(euros(13), largest), "█▋");
+        assert_eq!(bar(Decimal::new(1, 2), largest), "▏");
+        assert_eq!(bar(euros(0), largest), "");
     }
 }

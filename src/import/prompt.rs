@@ -96,7 +96,7 @@ fn typed_part_amount(answer: &str, rest: Decimal) -> Option<Decimal> {
 
 fn part_amount(rest: Decimal) -> Result<Option<Decimal>, KakeboError> {
     loop {
-        let question = format!("Amount (up to {rest}, sums like 1,99+2,49 work)");
+        let question = format!("Amount (up to {rest})");
         let Some(answer) = Text::new(&question).prompt_skippable()? else {
             return Ok(None);
         };
