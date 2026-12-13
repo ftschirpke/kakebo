@@ -22,6 +22,7 @@ const NO_SUBCATEGORY: &str = "No subcategory";
 const NEW_SUBCATEGORY: &str = "Add new subcategory";
 const PAID_FOR_GROUP: &str = "Group payment (paid for others)";
 const REPAID_BY_PERSON: &str = "Repayment of group payment";
+const TRANSFER: &str = "Transfer between own accounts";
 const SKIP_FOR_NOW: &str = "Skip for now";
 const NEW_GROUP_PAYMENT: &str = "New group payment";
 const FIRST_OPTION: usize = 0;
@@ -40,11 +41,12 @@ impl Decider for PromptDecider {
             let picked = top_level_pick(
                 row.categories,
                 row.suggestion,
-                &[group_option, SKIP_FOR_NOW],
+                &[group_option, TRANSFER, SKIP_FOR_NOW],
             )?;
             let outcome = match picked {
                 None => return Ok(Outcome::Stopped),
                 Some(Picked::Other(SKIP_FOR_NOW)) => return Ok(Outcome::SkippedForNow),
+                Some(Picked::Other(TRANSFER)) => return Ok(Outcome::TransferBetweenOwnAccounts),
                 Some(Picked::Other(PAID_FOR_GROUP)) => paid_for_group(row)?,
                 Some(Picked::Other(_)) => repaid_by_person(row)?,
                 Some(Picked::Category(pick)) => categorized(pick, row)?,

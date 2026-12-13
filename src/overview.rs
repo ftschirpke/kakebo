@@ -33,6 +33,7 @@ pub struct MonthlyOverview {
     pub income: Decimal,
     pub lent: Decimal,
     pub repaid: Decimal,
+    pub transfer_balance: Decimal,
     pub spending_largest_first: Vec<CategorySpending>,
 }
 
@@ -59,6 +60,7 @@ impl MonthlyOverview {
             BTreeMap::new();
         let mut lent = Decimal::ZERO;
         let mut repaid = Decimal::ZERO;
+        let mut transfer_balance = Decimal::ZERO;
         for transaction in transactions {
             let bank_amount = transaction.bank.amount;
             let (category, own_amount) = match &transaction.assignment {
@@ -71,6 +73,10 @@ impl MonthlyOverview {
                 }
                 Assignment::Repayment(_) => {
                     repaid += bank_amount;
+                    continue;
+                }
+                Assignment::Transfer {} => {
+                    transfer_balance += bank_amount;
                     continue;
                 }
             };
@@ -117,6 +123,7 @@ impl MonthlyOverview {
             income,
             lent,
             repaid,
+            transfer_balance,
             spending_largest_first,
         })
     }
@@ -180,6 +187,12 @@ pub fn render(day_in_month: Date, overview: &MonthlyOverview) -> String {
             "   lent {}   repaid {}",
             money(overview.lent),
             money(overview.repaid)
+        ));
+    }
+    if !overview.transfer_balance.is_zero() {
+        heading.push_str(&format!(
+            "   transfers {}",
+            money(overview.transfer_balance)
         ));
     }
     let rows = rows(overview);
@@ -309,6 +322,28 @@ mod tests {
     }
 
     #[test]
+    fn transfers_left_out_and_their_balance_shown_when_not_zero() {
+        let both_sides = [
+            assigned(-5000, Assignment::Transfer {}),
+            assigned(5000, Assignment::Transfer {}),
+        ];
+        let one_side = [assigned(-5000, Assignment::Transfer {})];
+
+        let balanced = MonthlyOverview::of(&both_sides, &[]).unwrap();
+        let unbalanced = MonthlyOverview::of(&one_side, &[]).unwrap();
+
+        assert_eq!((balanced.spent, balanced.income), (euros(0), euros(0)));
+        assert_eq!(
+            render(DECEMBER, &balanced),
+            "December 2026   2 transactions   spent 0.00   income 0.00\n"
+        );
+        assert_eq!(
+            render(DECEMBER, &unbalanced),
+            "December 2026   1 transactions   spent 0.00   income 0.00   transfers -50.00\n"
+        );
+    }
+
+    #[test]
     fn transaction_of_missing_group_payment_rejected() {
         let missing = Assignment::GroupPayment(GroupPaymentId::in_year(2026, 7));
 
@@ -329,6 +364,7 @@ mod tests {
                 income: euros(2000),
                 lent: euros(0),
                 repaid: euros(0),
+                transfer_balance: euros(0),
                 spending_largest_first: vec![
                     CategorySpending {
                         category: category("rent"),

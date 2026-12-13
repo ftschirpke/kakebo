@@ -72,6 +72,7 @@ pub enum Outcome {
         person: PersonId,
         covered: Vec<GroupPaymentId>,
     },
+    TransferBetweenOwnAccounts,
     SkippedForNow,
     Stopped,
 }
@@ -209,6 +210,7 @@ pub fn store_until_decider_stops(
                 &transaction.counterparty,
                 decision,
             )?,
+            Outcome::TransferBetweenOwnAccounts => (Assignment::Transfer {}, None),
             Outcome::PaidForGroupPayment(payment) => (known_group_payment(&row, payment)?, None),
             Outcome::PaidForNewGroupPayment(chosen) => {
                 let payment = group_payments::add_unsaved(manager, vault, chosen, None)?;
@@ -462,6 +464,25 @@ mod tests {
         let remaining =
             not_yet_stored_oldest_first(&mut manager, &vault, vec![rent(), coffee()]).unwrap();
         assert_eq!(remaining, [rent()]);
+    }
+
+    #[test]
+    fn transfer_stored_without_category() {
+        let directory = TestDirectory::new("import-transfer");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let mut decider = ScriptedDecider::deciding(vec![Outcome::TransferBetweenOwnAccounts]);
+
+        store_until_decider_stops(&mut manager, &vault, vec![coffee()], &mut decider).unwrap();
+
+        assert_eq!(
+            stored_assignments(&mut manager, &vault),
+            [(coffee().id, Assignment::Transfer {})]
+        );
+        assert!(manager
+            .records::<Category>(&vault.categories)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

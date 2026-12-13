@@ -22,7 +22,7 @@ pub struct StoredLinks {
 impl StoredLinks {
     fn add(&mut self, transaction: &Transaction) {
         match &transaction.assignment {
-            Assignment::Category(_) => {}
+            Assignment::Category(_) | Assignment::Transfer {} => {}
             Assignment::GroupPayment(payment) => {
                 self.paid.insert(payment.clone());
             }

@@ -118,6 +118,7 @@ pub enum Assignment {
     Category(Category),
     GroupPayment(GroupPaymentId),
     Repayment(RepaidGroupPayments),
+    Transfer {},
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -257,7 +258,9 @@ mod tests {
             }),
             Some("Danke".to_string()),
         );
+        let transfer = undecided_grocery_purchase().assigned(Assignment::Transfer {}, None);
         let expected_endings = [
+            (&transfer, r#""transfer":{}}"#),
             (&paid_for_group, r#""group_payment":"2026-3"}"#),
             (
                 &repaid,
