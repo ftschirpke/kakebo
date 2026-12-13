@@ -4,6 +4,7 @@ use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use super::group_payment::{GroupPaymentId, PersonId};
 use crate::errors::KakeboError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -80,11 +81,11 @@ pub struct BankTransaction {
 }
 
 impl BankTransaction {
-    pub fn decided(self, decision: Decision) -> Transaction {
+    pub fn assigned(self, assignment: Assignment, note: Option<String>) -> Transaction {
         Transaction {
             bank: self,
-            category: decision.category,
-            note: decision.note,
+            assignment,
+            note,
         }
     }
 }
@@ -106,10 +107,25 @@ pub struct Decision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepaidGroupPayments {
+    pub person: PersonId,
+    pub group_payments: Vec<GroupPaymentId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Assignment {
+    Category(Category),
+    GroupPayment(GroupPaymentId),
+    Repayment(RepaidGroupPayments),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Transaction {
     #[serde(flatten)]
     pub bank: BankTransaction,
-    pub category: Category,
+    #[serde(flatten)]
+    pub assignment: Assignment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -196,10 +212,10 @@ mod tests {
 
     #[test]
     fn note_survives_jsonl_round_trip() {
-        let transaction = undecided_grocery_purchase().decided(Decision {
-            category: category("groceries"),
-            note: Some("Geburtstagskuchen".to_string()),
-        });
+        let transaction = undecided_grocery_purchase().assigned(
+            Assignment::Category(category("groceries")),
+            Some("Geburtstagskuchen".to_string()),
+        );
         let line = serde_json::to_string(&transaction).unwrap();
         let parsed: Transaction = serde_json::from_str(&line).unwrap();
         assert_eq!(parsed, transaction);
@@ -210,6 +226,53 @@ mod tests {
         let line = serde_json::to_string(&grocery_purchase()).unwrap();
         assert!(line.starts_with(r#"{"id":"3f9a1c","account":"giro","#));
         assert!(line.ends_with(r#""category":"groceries"}"#));
+    }
+
+    const STORED_BANK_FIELDS: &str = concat!(
+        r#"{"id":"3f9a1c","account":"giro","booking_date":"2026-12-11","amount":"-42.50","#,
+        r#""counterparty":"REWE Markt GmbH","purpose":"Kartenzahlung\n11.12. 18:03","#,
+        r#""raw_csv_row":"2026-12-11;REWE Markt GmbH;-42,50","#,
+    );
+
+    #[test]
+    fn stored_line_with_category_still_read() {
+        let line = format!(r#"{STORED_BANK_FIELDS}"category":"groceries"}}"#);
+
+        let parsed: Transaction = serde_json::from_str(&line).unwrap();
+
+        assert_eq!(parsed, grocery_purchase());
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), line);
+    }
+
+    #[test]
+    fn group_payment_and_repayment_take_place_of_category() {
+        let paid_for_group = undecided_grocery_purchase().assigned(
+            Assignment::GroupPayment(GroupPaymentId("2026-3".to_string())),
+            None,
+        );
+        let repaid = undecided_grocery_purchase().assigned(
+            Assignment::Repayment(RepaidGroupPayments {
+                person: PersonId(4),
+                group_payments: vec![GroupPaymentId("2026-3".to_string())],
+            }),
+            Some("Danke".to_string()),
+        );
+        let expected_endings = [
+            (&paid_for_group, r#""group_payment":"2026-3"}"#),
+            (
+                &repaid,
+                r#""repayment":{"person":4,"group_payments":["2026-3"]},"note":"Danke"}"#,
+            ),
+        ];
+
+        for (transaction, expected_ending) in expected_endings {
+            let line = serde_json::to_string(transaction).unwrap();
+            assert_eq!(line, format!("{STORED_BANK_FIELDS}{expected_ending}"));
+            assert_eq!(
+                &serde_json::from_str::<Transaction>(&line).unwrap(),
+                transaction
+            );
+        }
     }
 
     #[test]

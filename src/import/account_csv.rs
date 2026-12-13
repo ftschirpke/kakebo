@@ -108,8 +108,12 @@ pub fn parse(
         let repetition = earlier_identical_rows
             .entry(raw_csv_row.clone())
             .or_default();
-        let id = match columns.id {
-            Some(id_column) => TransactionId(record[id_column].to_string()),
+        let own_id = columns
+            .id
+            .map(|id_column| record[id_column].trim())
+            .filter(|own_id| !own_id.is_empty());
+        let id = match own_id {
+            Some(own_id) => TransactionId(own_id.to_string()),
             None => transaction_id(account, &raw_csv_row, *repetition),
         };
         *repetition += 1;
@@ -259,6 +263,27 @@ mod tests {
     }
 
     #[test]
+    fn rows_without_transaction_code_get_different_ids() {
+        let paypal = AccountId("paypal".to_string());
+        let columns = [
+            "Datum",
+            "Beschreibung",
+            "Brutto",
+            "Transaktionscode",
+            "Name",
+        ];
+        let header = quoted_csv_line(&columns, ",");
+        let fee = quoted_csv_line(&["03.12.2026", "Fee", "-1,00", "", "PayPal"], ",");
+        let refund = quoted_csv_line(&["04.12.2026", "Refund", "5,00", "", "Shop"], ",");
+        let content = format!("{header}\n{fee}\n{refund}\n");
+
+        let transactions = parse(&paypal, &default_format("paypal"), content.as_bytes()).unwrap();
+
+        assert!(!transactions[0].id.0.is_empty());
+        assert_ne!(transactions[0].id, transactions[1].id);
+    }
+
+    #[test]
     fn paypal_row_uses_own_columns_and_transaction_code_as_id() {
         let paypal = AccountId("paypal".to_string());
         let header = quoted_csv_line(
@@ -297,6 +322,19 @@ mod tests {
                 raw_csv_row: row,
             }]
         );
+    }
+
+    #[test]
+    fn recovery_check_csv_holds_two_giro_transactions() {
+        let content = include_bytes!("../../docs/recovery-check/fake-bank.csv");
+
+        let transactions = parse(&giro(), &default_format("giro"), content).unwrap();
+
+        let counterparties: Vec<&str> = transactions
+            .iter()
+            .map(|transaction| transaction.counterparty.as_str())
+            .collect();
+        assert_eq!(counterparties, ["Fake Landlord", "Fake Market GmbH"]);
     }
 
     #[test]

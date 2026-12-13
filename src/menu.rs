@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use inquire::{Password, Select, Text};
+use jiff::ZonedDateTime;
 
 use crate::{
     entries::transaction::{AccountId, Transaction},
     errors::KakeboError,
     file_management::FileManager,
+    group_payments::{self, prompt::PromptCreator, GroupPaymentSuggestion},
     import::{
         self,
         account_format::{self, AccountFormats},
@@ -17,6 +19,7 @@ use crate::{
 };
 
 const IMPORT_CSV: &str = "Import CSV";
+const NEW_GROUP_PAYMENT: &str = "New group payment";
 const MONTHLY_OVERVIEW: &str = "Monthly overview";
 const QUIT: &str = "Quit";
 const MONTH_LABEL_FORMAT: &str = "%Y-%m";
@@ -47,9 +50,10 @@ pub fn unlocked_or_new_key(vault: &Vault) -> Result<VaultKey, KakeboError> {
 
 pub fn run(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
     loop {
-        let actions = vec![IMPORT_CSV, MONTHLY_OVERVIEW, QUIT];
+        let actions = vec![IMPORT_CSV, NEW_GROUP_PAYMENT, MONTHLY_OVERVIEW, QUIT];
         let outcome = match Select::new("kakebo", actions).prompt_skippable()? {
             Some(IMPORT_CSV) => import_csv_at_prompted_path(manager, vault),
+            Some(NEW_GROUP_PAYMENT) => new_group_payment(manager, vault),
             Some(MONTHLY_OVERVIEW) => show_monthly_overview(manager, vault),
             _ => return Ok(()),
         };
@@ -57,6 +61,36 @@ pub fn run(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> 
             println!("{error}");
         }
     }
+}
+
+fn new_group_payment(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
+    let suggestion = GroupPaymentSuggestion::blank_on(ZonedDateTime::now().date());
+    let stored = group_payments::create_and_store(manager, vault, &suggestion, &mut PromptCreator)?;
+    match stored {
+        Some(payment) => println!("Stored group payment {}.", payment.id.0),
+        None => println!("Nothing stored."),
+    }
+    Ok(())
+}
+
+pub fn import_v1_group_export(
+    manager: &mut FileManager,
+    vault: &Vault,
+    export_path: &Path,
+) -> Result<(), KakeboError> {
+    let export = std::fs::read_to_string(export_path)?;
+    println!("Esc stops.");
+    let counts = group_payments::v1_export::import_until_creator_stops(
+        manager,
+        vault,
+        &export,
+        &mut PromptCreator,
+    )?;
+    println!(
+        "\nStored {}, {} already stored, {} left for next time.",
+        counts.imported, counts.already_stored, counts.left_for_next_time
+    );
+    Ok(())
 }
 
 fn show_monthly_overview(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
@@ -76,9 +110,10 @@ fn show_monthly_overview(manager: &mut FileManager, vault: &Vault) -> Result<(),
         .iter()
         .zip(&labels)
         .filter(|(_, label)| **label == chosen);
+    let all_group_payments = group_payments::links::all_group_payments(manager, vault)?;
     for (month, _) in chosen_months {
         let transactions = manager.records::<Transaction>(&vault.transactions_of_month(*month))?;
-        let overview = MonthlyOverview::of(transactions);
+        let overview = MonthlyOverview::of(transactions, &all_group_payments)?;
         println!("\n{}\n", overview::render(*month, &overview));
     }
     Ok(())
@@ -125,11 +160,12 @@ pub fn import_csv(
         "{} already stored, {undecided_count} to decide. Esc stops.",
         parsed_count - undecided_count
     );
-    let stored_count =
-        import::store_until_decider_stops(manager, vault, undecided, &mut PromptDecider)?;
+    let decided = import::store_until_decider_stops(manager, vault, undecided, &mut PromptDecider)?;
     println!(
-        "\nStored {stored_count}, {} left for next time.",
-        undecided_count - stored_count
+        "\nStored {}, {} left for next time ({} of them skipped).",
+        decided.stored,
+        undecided_count - decided.stored,
+        decided.skipped
     );
     Ok(())
 }

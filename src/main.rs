@@ -31,6 +31,7 @@ use vault::Vault;
 mod entries;
 mod errors;
 mod file_management;
+mod group_payments;
 mod import;
 mod menu;
 mod overview;
@@ -898,6 +899,7 @@ struct V2Args {
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 enum V2Command {
     Import { csv: PathBuf },
+    ImportV1Groups { export: PathBuf },
 }
 
 fn v2_run() -> Result<(), KakeboError> {
@@ -907,6 +909,9 @@ fn v2_run() -> Result<(), KakeboError> {
     let mut manager = FileManager::encrypted(CacheLimits::default(), key);
     match args.command {
         Some(V2Command::Import { csv }) => menu::import_csv(&mut manager, &vault, &csv)?,
+        Some(V2Command::ImportV1Groups { export }) => {
+            menu::import_v1_group_export(&mut manager, &vault, &export)?
+        }
         None => menu::run(&mut manager, &vault)?,
     }
     manager.save_all()

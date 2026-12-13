@@ -9,7 +9,7 @@ use jiff::civil::Date;
 use rust_decimal::Decimal;
 
 use crate::entries::transaction::{
-    AccountId, BankTransaction, Category, Decision, Transaction, TransactionId,
+    AccountId, Assignment, BankTransaction, Category, Transaction, TransactionId,
 };
 
 pub struct TestDirectory {
@@ -58,8 +58,5 @@ pub fn undecided_grocery_purchase() -> BankTransaction {
 }
 
 pub fn grocery_purchase() -> Transaction {
-    undecided_grocery_purchase().decided(Decision {
-        category: category("groceries"),
-        note: None,
-    })
+    undecided_grocery_purchase().assigned(Assignment::Category(category("groceries")), None)
 }

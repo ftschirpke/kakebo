@@ -3,7 +3,13 @@ use std::collections::BTreeMap;
 use jiff::civil::Date;
 use rust_decimal::{prelude::ToPrimitive, Decimal};
 
-use crate::entries::transaction::{Category, Transaction};
+use crate::{
+    entries::{
+        group_payment::{GroupPayment, GroupPaymentId},
+        transaction::{Assignment, Category, Transaction},
+    },
+    errors::KakeboError,
+};
 
 const NO_SUBCATEGORY_LABEL: &str = "(no subcategory)";
 const SUBCATEGORY_INDENTATION: &str = "  ";
@@ -25,23 +31,58 @@ pub struct MonthlyOverview {
     pub transaction_count: usize,
     pub spent: Decimal,
     pub income: Decimal,
+    pub lent: Decimal,
+    pub repaid: Decimal,
     pub spending_largest_first: Vec<CategorySpending>,
 }
 
+fn paid_group_payment<'payments>(
+    transaction: &Transaction,
+    payment: &GroupPaymentId,
+    group_payments: &'payments [GroupPayment],
+) -> Result<&'payments GroupPayment, KakeboError> {
+    let known = group_payments.iter().find(|known| known.id == *payment);
+    known.ok_or_else(|| {
+        KakeboError::InvalidArgument(format!(
+            "transaction {} refers to missing group payment {}",
+            transaction.bank.id.0, payment.0
+        ))
+    })
+}
+
 impl MonthlyOverview {
-    pub fn of(transactions: &[Transaction]) -> Self {
+    pub fn of(
+        transactions: &[Transaction],
+        group_payments: &[GroupPayment],
+    ) -> Result<Self, KakeboError> {
         let mut balance_by_subcategory: BTreeMap<Category, BTreeMap<String, Decimal>> =
             BTreeMap::new();
+        let mut lent = Decimal::ZERO;
+        let mut repaid = Decimal::ZERO;
         for transaction in transactions {
-            let (top_level, subcategory) = match transaction.category.parent() {
-                Some(parent) => (parent, transaction.category.name_within_parent()),
-                None => (transaction.category.clone(), NO_SUBCATEGORY_LABEL),
+            let bank_amount = transaction.bank.amount;
+            let (category, own_amount) = match &transaction.assignment {
+                Assignment::Category(category) => (category, bank_amount),
+                Assignment::GroupPayment(payment) => {
+                    let payment = paid_group_payment(transaction, payment, group_payments)?;
+                    let own_amount = payment.user_part_of(bank_amount);
+                    lent += own_amount - bank_amount;
+                    (&payment.category, own_amount)
+                }
+                Assignment::Repayment(_) => {
+                    repaid += bank_amount;
+                    continue;
+                }
+            };
+            let (top_level, subcategory) = match category.parent() {
+                Some(parent) => (parent, category.name_within_parent()),
+                None => (category.clone(), NO_SUBCATEGORY_LABEL),
             };
             *balance_by_subcategory
                 .entry(top_level)
                 .or_default()
                 .entry(subcategory.to_string())
-                .or_default() += transaction.bank.amount;
+                .or_default() += own_amount;
         }
 
         let mut income = Decimal::ZERO;
@@ -67,15 +108,17 @@ impl MonthlyOverview {
         }
         spending_largest_first.sort_by(|spending, other| other.spent.cmp(&spending.spent));
 
-        Self {
+        Ok(Self {
             transaction_count: transactions.len(),
             spent: spending_largest_first
                 .iter()
                 .map(|spending| spending.spent)
                 .sum(),
             income,
+            lent,
+            repaid,
             spending_largest_first,
-        }
+        })
     }
 }
 
@@ -124,13 +167,21 @@ fn rows(overview: &MonthlyOverview) -> Vec<Row> {
 }
 
 pub fn render(day_in_month: Date, overview: &MonthlyOverview) -> String {
-    let heading = format!(
+    let mut heading = format!(
         "{}   {} transactions   spent {}   income {}",
         day_in_month.strftime(MONTH_HEADING_FORMAT),
         overview.transaction_count,
         money(overview.spent),
         money(overview.income)
     );
+    let has_group_amounts = !overview.lent.is_zero() || !overview.repaid.is_zero();
+    if has_group_amounts {
+        heading.push_str(&format!(
+            "   lent {}   repaid {}",
+            money(overview.lent),
+            money(overview.repaid)
+        ));
+    }
     let rows = rows(overview);
     let label_width = rows
         .iter()
@@ -168,7 +219,10 @@ pub fn render(day_in_month: Date, overview: &MonthlyOverview) -> String {
 mod tests {
     use super::*;
     use crate::{
-        entries::transaction::Decision,
+        entries::{
+            group_payment::{PersonId, Share},
+            transaction::RepaidGroupPayments,
+        },
         test_support::{bank_transaction, category},
     };
 
@@ -177,10 +231,7 @@ mod tests {
     fn transaction(amount_in_cents: i64, category_name: &str) -> Transaction {
         let mut bank = bank_transaction("3f9a1c", DECEMBER, "Somebody");
         bank.amount = Decimal::new(amount_in_cents, 2);
-        bank.decided(Decision {
-            category: category(category_name),
-            note: None,
-        })
+        bank.assigned(Assignment::Category(category(category_name)), None)
     }
 
     fn december_transactions() -> Vec<Transaction> {
@@ -198,9 +249,77 @@ mod tests {
         Decimal::new(amount * 100, 2)
     }
 
+    fn dinner_shared_in_four() -> GroupPayment {
+        GroupPayment {
+            id: GroupPaymentId::in_year(2026, 1),
+            date: DECEMBER,
+            description: "Dinner".to_string(),
+            category: category("Restaurant"),
+            total_amount: euros(80),
+            raw_user_amount: euros(20),
+            shares: vec![Share {
+                person: PersonId(1),
+                raw_amount: euros(60),
+            }],
+            v1_export_line: None,
+        }
+    }
+
+    fn assigned(amount_in_cents: i64, assignment: Assignment) -> Transaction {
+        Transaction {
+            assignment,
+            ..transaction(amount_in_cents, "unused")
+        }
+    }
+
+    #[test]
+    fn only_own_part_of_group_payment_counts_as_spending() {
+        let dinner = dinner_shared_in_four();
+        let transactions = [
+            assigned(-8000, Assignment::GroupPayment(dinner.id.clone())),
+            transaction(-1000, "Restaurant"),
+        ];
+
+        let overview = MonthlyOverview::of(&transactions, &[dinner]).unwrap();
+
+        assert_eq!(overview.spent, euros(30));
+        assert_eq!(overview.lent, euros(60));
+        assert_eq!(
+            overview.spending_largest_first[0].category,
+            category("Restaurant")
+        );
+    }
+
+    #[test]
+    fn repayment_is_neither_income_nor_spending() {
+        let repaid = RepaidGroupPayments {
+            person: PersonId(1),
+            group_payments: vec![],
+        };
+        let transactions = [assigned(6000, Assignment::Repayment(repaid))];
+
+        let overview = MonthlyOverview::of(&transactions, &[]).unwrap();
+
+        assert_eq!(overview.income, euros(0));
+        assert_eq!(overview.repaid, euros(60));
+        assert_eq!(
+            render(DECEMBER, &overview),
+            "December 2026   1 transactions   spent 0.00   income 0.00   lent 0.00   repaid 60.00\n"
+        );
+    }
+
+    #[test]
+    fn transaction_of_missing_group_payment_rejected() {
+        let missing = Assignment::GroupPayment(GroupPaymentId::in_year(2026, 7));
+
+        let overview = MonthlyOverview::of(&[assigned(-8000, missing)], &[]);
+
+        assert!(matches!(overview, Err(KakeboError::InvalidArgument(_))));
+    }
+
     #[test]
     fn spending_grouped_by_category_largest_first() {
-        let overview = MonthlyOverview::of(&december_transactions());
+        let overview = MonthlyOverview::of(&december_transactions(), &[]).unwrap();
 
         assert_eq!(
             overview,
@@ -208,6 +327,8 @@ mod tests {
                 transaction_count: 6,
                 spent: euros(720),
                 income: euros(2000),
+                lent: euros(0),
+                repaid: euros(0),
                 spending_largest_first: vec![
                     CategorySpending {
                         category: category("rent"),
@@ -230,8 +351,8 @@ mod tests {
 
     #[test]
     fn refund_reduces_spending_of_its_category() {
-        let overview =
-            MonthlyOverview::of(&[transaction(-5000, "hobby"), transaction(2000, "hobby")]);
+        let refunded = [transaction(-5000, "hobby"), transaction(2000, "hobby")];
+        let overview = MonthlyOverview::of(&refunded, &[]).unwrap();
 
         assert_eq!(overview.spent, euros(30));
         assert_eq!(overview.income, euros(0));
@@ -239,7 +360,7 @@ mod tests {
 
     #[test]
     fn month_without_transactions_has_no_rows() {
-        let overview = MonthlyOverview::of(&[]);
+        let overview = MonthlyOverview::of(&[], &[]).unwrap();
 
         assert_eq!(overview.spent, Decimal::ZERO);
         assert!(overview.spending_largest_first.is_empty());
@@ -251,7 +372,7 @@ mod tests {
 
     #[test]
     fn overview_rendered_with_bars_scaled_to_largest_category() {
-        let overview = MonthlyOverview::of(&december_transactions());
+        let overview = MonthlyOverview::of(&december_transactions(), &[]).unwrap();
         let bar_of = |width: usize| BAR_CHARACTER.repeat(width);
 
         let expected = [

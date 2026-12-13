@@ -9,15 +9,22 @@ use jiff::civil::Date;
 use crate::errors::KakeboError;
 
 const TRANSACTIONS_DIRECTORY: &str = "transactions";
+const GROUP_PAYMENTS_DIRECTORY: &str = "group_payments";
+const REPAYMENTS_DIRECTORY: &str = "repayments";
+const PEOPLE_FILE: &str = "people.jsonl.age";
 const KEY_FILE: &str = "key.age";
 const ACCOUNTS_FILE: &str = "accounts.toml";
 const CATEGORIES_FILE: &str = "categories.jsonl.age";
 const REMEMBERED_CHOICES_FILE: &str = "remembered_choices.jsonl.age";
 const MONTH_FILE_SUFFIX: &str = ".jsonl.age";
+const YEAR_FILE_SUFFIX: &str = ".jsonl.age";
 const FIRST_DAY: i8 = 1;
 
 pub struct Vault {
     transactions_directory: PathBuf,
+    group_payments_directory: PathBuf,
+    repayments_directory: PathBuf,
+    pub people: PathBuf,
     pub key: PathBuf,
     pub accounts: PathBuf,
     pub categories: PathBuf,
@@ -28,6 +35,9 @@ impl Vault {
     pub fn in_directory(root: &Path) -> Self {
         Self {
             transactions_directory: root.join(TRANSACTIONS_DIRECTORY),
+            group_payments_directory: root.join(GROUP_PAYMENTS_DIRECTORY),
+            repayments_directory: root.join(REPAYMENTS_DIRECTORY),
+            people: root.join(PEOPLE_FILE),
             key: root.join(KEY_FILE),
             accounts: root.join(ACCOUNTS_FILE),
             categories: root.join(CATEGORIES_FILE),
@@ -38,7 +48,26 @@ impl Vault {
     pub fn holds_encrypted_data(&self) -> Result<bool, KakeboError> {
         Ok(self.categories.exists()
             || self.remembered_choices.exists()
+            || self.people.exists()
+            || self.group_payments_directory.exists()
+            || self.repayments_directory.exists()
             || !self.months_with_transactions_newest_first()?.is_empty())
+    }
+
+    pub fn group_payments_of_year(&self, day_in_year: Date) -> PathBuf {
+        year_file_in(&self.group_payments_directory, day_in_year)
+    }
+
+    pub fn group_payment_files(&self) -> Result<Vec<PathBuf>, KakeboError> {
+        year_files_in(&self.group_payments_directory)
+    }
+
+    pub fn repayment_files(&self) -> Result<Vec<PathBuf>, KakeboError> {
+        year_files_in(&self.repayments_directory)
+    }
+
+    pub fn repayments_of_year(&self, day_in_year: Date) -> PathBuf {
+        year_file_in(&self.repayments_directory, day_in_year)
     }
 
     pub fn transactions_of_month(&self, day_in_month: Date) -> PathBuf {
@@ -63,6 +92,17 @@ impl Vault {
         first_days_of_months.reverse();
         Ok(first_days_of_months)
     }
+}
+
+fn year_file_in(directory: &Path, day_in_year: Date) -> PathBuf {
+    directory.join(format!("{:04}{YEAR_FILE_SUFFIX}", day_in_year.year()))
+}
+
+fn year_files_in(directory: &Path) -> Result<Vec<PathBuf>, KakeboError> {
+    let mut year_files = entries_of(directory)?;
+    year_files.retain(|file| number_before::<i16>(file, YEAR_FILE_SUFFIX).is_some());
+    year_files.sort();
+    Ok(year_files)
 }
 
 fn entries_of(directory: &Path) -> Result<Vec<PathBuf>, KakeboError> {
@@ -153,6 +193,21 @@ mod tests {
         assert_eq!(
             vault.transactions_of_month(Date::constant(2026, 3, 17)),
             Path::new("vault/transactions/2026/03.jsonl.age")
+        );
+    }
+
+    #[test]
+    fn group_payments_and_repayments_in_one_encrypted_file_per_year() {
+        let vault = Vault::in_directory(Path::new("vault"));
+        let day = Date::constant(2026, 3, 17);
+
+        assert_eq!(
+            vault.group_payments_of_year(day),
+            Path::new("vault/group_payments/2026.jsonl.age")
+        );
+        assert_eq!(
+            vault.repayments_of_year(day),
+            Path::new("vault/repayments/2026.jsonl.age")
         );
     }
 

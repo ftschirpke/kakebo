@@ -3,11 +3,23 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    entries::transaction::{
-        AccountId, BankTransaction, Category, Decision, Transaction, TransactionId,
+    entries::{
+        group_payment::{GroupPayment, GroupPaymentId, Person, PersonId, Repayment},
+        transaction::{
+            AccountId, Assignment, BankTransaction, Category, Decision, RepaidGroupPayments,
+            Transaction, TransactionId,
+        },
     },
     errors::KakeboError,
     file_management::FileManager,
+    group_payments::{
+        self,
+        links::{
+            all_group_payments, all_repayments, stored_links, unsettled_shares_open_first,
+            RepaymentSplit, StoredLinks,
+        },
+        ChosenGroupPayment,
+    },
     vault::Vault,
 };
 
@@ -41,13 +53,37 @@ pub fn transaction_id(
     TransactionId(id)
 }
 
+pub struct Row<'data> {
+    pub transaction: &'data BankTransaction,
+    pub categories: &'data [Category],
+    pub suggestion: Option<&'data Category>,
+    pub people: &'data [Person],
+    pub group_payments: &'data [GroupPayment],
+    pub repayments: &'data [Repayment],
+    pub links: &'data StoredLinks,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Categorized(Decision),
+    PaidForGroupPayment(GroupPaymentId),
+    PaidForNewGroupPayment(ChosenGroupPayment),
+    RepaidBy {
+        person: PersonId,
+        covered: Vec<GroupPaymentId>,
+    },
+    SkippedForNow,
+    Stopped,
+}
+
 pub trait Decider {
-    fn decide(
-        &mut self,
-        transaction: &BankTransaction,
-        categories: &[Category],
-        suggestion: Option<&Category>,
-    ) -> Result<Option<Decision>, KakeboError>;
+    fn decide(&mut self, row: &Row) -> Result<Outcome, KakeboError>;
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DecidedRows {
+    pub stored: usize,
+    pub skipped: usize,
 }
 
 pub fn not_yet_stored_oldest_first(
@@ -83,34 +119,111 @@ pub fn add_category_with_parent(
     Ok(())
 }
 
+fn categorized(
+    manager: &mut FileManager,
+    vault: &Vault,
+    remembered: &[RememberedChoice],
+    counterparty: &str,
+    decision: Decision,
+) -> Result<(Assignment, Option<String>), KakeboError> {
+    let new_choice = choice_to_remember(remembered, counterparty, &decision.category);
+    if let Some(new_choice) = new_choice {
+        manager.append(&vault.remembered_choices, new_choice)?;
+    }
+    add_category_with_parent(manager, &vault.categories, &decision.category)?;
+    Ok((Assignment::Category(decision.category), decision.note))
+}
+
+fn repaid(
+    manager: &mut FileManager,
+    vault: &Vault,
+    row: &Row,
+    person: PersonId,
+    covered: Vec<GroupPaymentId>,
+) -> Result<Assignment, KakeboError> {
+    let received_on = row.transaction.booking_date;
+    let mut covered_shares = unsettled_shares_open_first(
+        person,
+        received_on,
+        row.group_payments,
+        row.repayments,
+        row.links,
+    );
+    covered_shares.retain(|share| covered.contains(&share.payment));
+    let split = RepaymentSplit::of(row.transaction.amount, &covered_shares);
+    if let Some(repayment) = split.new_repayment(row.transaction, person) {
+        manager.append(&vault.repayments_of_year(received_on), repayment)?;
+    }
+    Ok(Assignment::Repayment(RepaidGroupPayments {
+        person,
+        group_payments: covered,
+    }))
+}
+
+fn known_group_payment(row: &Row, payment: GroupPaymentId) -> Result<Assignment, KakeboError> {
+    let is_known = row.group_payments.iter().any(|known| known.id == payment);
+    if !is_known {
+        return Err(KakeboError::InvalidArgument(format!(
+            "group payment {} does not exist",
+            payment.0
+        )));
+    }
+    Ok(Assignment::GroupPayment(payment))
+}
+
 pub fn store_until_decider_stops(
     manager: &mut FileManager,
     vault: &Vault,
     undecided: Vec<BankTransaction>,
     decider: &mut impl Decider,
-) -> Result<usize, KakeboError> {
-    let mut stored_count = 0;
+) -> Result<DecidedRows, KakeboError> {
+    let mut decided = DecidedRows::default();
     for transaction in undecided {
         let categories = manager.records::<Category>(&vault.categories)?.to_vec();
         let remembered = manager
             .records::<RememberedChoice>(&vault.remembered_choices)?
             .to_vec();
-        let suggestion = suggested_category(&remembered, &transaction.counterparty);
-        let Some(decision) = decider.decide(&transaction, &categories, suggestion)? else {
-            break;
+        let people = manager.records::<Person>(&vault.people)?.to_vec();
+        let group_payments = all_group_payments(manager, vault)?;
+        let repayments = all_repayments(manager, vault)?;
+        let links = stored_links(manager, vault)?;
+        let row = Row {
+            transaction: &transaction,
+            categories: &categories,
+            suggestion: suggested_category(&remembered, &transaction.counterparty),
+            people: &people,
+            group_payments: &group_payments,
+            repayments: &repayments,
+            links: &links,
         };
-        let new_choice =
-            choice_to_remember(&remembered, &transaction.counterparty, &decision.category);
-        if let Some(new_choice) = new_choice {
-            manager.append(&vault.remembered_choices, new_choice)?;
-        }
-        add_category_with_parent(manager, &vault.categories, &decision.category)?;
+        let (assignment, note) = match decider.decide(&row)? {
+            Outcome::Stopped => break,
+            Outcome::SkippedForNow => {
+                decided.skipped += 1;
+                continue;
+            }
+            Outcome::Categorized(decision) => categorized(
+                manager,
+                vault,
+                &remembered,
+                &transaction.counterparty,
+                decision,
+            )?,
+            Outcome::PaidForGroupPayment(payment) => (known_group_payment(&row, payment)?, None),
+            Outcome::PaidForNewGroupPayment(chosen) => {
+                let payment = group_payments::add_unsaved(manager, vault, chosen, None)?;
+                (Assignment::GroupPayment(payment.id), None)
+            }
+            Outcome::RepaidBy { person, covered } => {
+                (repaid(manager, vault, &row, person, covered)?, None)
+            }
+        };
         let month_file = vault.transactions_of_month(transaction.booking_date);
-        manager.append(&month_file, transaction.decided(decision))?;
+        manager.append(&month_file, transaction.assigned(assignment, note))?;
         manager.save_all()?;
-        stored_count += 1;
+        decided.stored += 1;
     }
-    Ok(stored_count)
+    Ok(decided)
 }
 
 #[cfg(test)]
@@ -118,47 +231,53 @@ mod tests {
     use std::{collections::VecDeque, path::PathBuf};
 
     use jiff::civil::Date;
+    use rust_decimal::Decimal;
 
     use super::*;
     use crate::{
+        entries::group_payment::SettledAmount,
         file_management::CacheLimits,
+        group_payments::{test_support::amount, ChosenPerson, ChosenShare},
         test_support::{
             bank_transaction, category, grocery_purchase, undecided_grocery_purchase, TestDirectory,
         },
     };
 
     struct ScriptedDecider {
-        remaining_decisions: VecDeque<Decision>,
+        remaining_outcomes: VecDeque<Outcome>,
         offered_categories: Vec<Vec<Category>>,
         offered_suggestions: Vec<Option<Category>>,
     }
 
+    fn categorized_as(name: &str) -> Outcome {
+        Outcome::Categorized(Decision {
+            category: category(name),
+            note: None,
+        })
+    }
+
     impl ScriptedDecider {
-        fn choosing(categories: &[&str]) -> Self {
+        fn deciding(outcomes: Vec<Outcome>) -> Self {
             Self {
-                remaining_decisions: categories
-                    .iter()
-                    .map(|name| Decision {
-                        category: category(name),
-                        note: None,
-                    })
-                    .collect(),
+                remaining_outcomes: outcomes.into(),
                 offered_categories: Vec::new(),
                 offered_suggestions: Vec::new(),
             }
         }
+
+        fn choosing(categories: &[&str]) -> Self {
+            Self::deciding(categories.iter().map(|name| categorized_as(name)).collect())
+        }
     }
 
     impl Decider for ScriptedDecider {
-        fn decide(
-            &mut self,
-            _transaction: &BankTransaction,
-            categories: &[Category],
-            suggestion: Option<&Category>,
-        ) -> Result<Option<Decision>, KakeboError> {
-            self.offered_categories.push(categories.to_vec());
-            self.offered_suggestions.push(suggestion.cloned());
-            Ok(self.remaining_decisions.pop_front())
+        fn decide(&mut self, row: &Row) -> Result<Outcome, KakeboError> {
+            self.offered_categories.push(row.categories.to_vec());
+            self.offered_suggestions.push(row.suggestion.cloned());
+            Ok(self
+                .remaining_outcomes
+                .pop_front()
+                .unwrap_or(Outcome::Stopped))
         }
     }
 
@@ -172,6 +291,34 @@ mod tests {
 
     fn december_file(vault: &Vault) -> PathBuf {
         vault.transactions_of_month(Date::constant(2026, 12, 1))
+    }
+
+    fn stored_assignments(
+        manager: &mut FileManager,
+        vault: &Vault,
+    ) -> Vec<(TransactionId, Assignment)> {
+        manager
+            .records::<Transaction>(&december_file(vault))
+            .unwrap()
+            .iter()
+            .map(|transaction| (transaction.bank.id.clone(), transaction.assignment.clone()))
+            .collect()
+    }
+
+    fn december_dinner() -> ChosenGroupPayment {
+        ChosenGroupPayment {
+            date: Date::constant(2026, 12, 4),
+            description: "Dinner".to_string(),
+            category: category("Restaurant"),
+            total_amount: amount("40"),
+            raw_user_amount: amount("20"),
+            shares: vec![ChosenShare {
+                person: ChosenPerson::New("Linh".to_string()),
+                raw_amount: amount("20"),
+                already_repaid: Decimal::ZERO,
+                position_in_suggestion: None,
+            }],
+        }
     }
 
     fn november_insurance() -> BankTransaction {
@@ -275,23 +422,190 @@ mod tests {
         let mut manager = FileManager::unencrypted(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["rent", "canteen"]);
 
-        let stored_count =
+        let decided =
             store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
                 .unwrap();
 
-        assert_eq!(stored_count, 2);
-        let stored: Vec<(TransactionId, Category)> = manager
-            .records::<Transaction>(&december_file(&vault))
-            .unwrap()
-            .iter()
-            .map(|transaction| (transaction.bank.id.clone(), transaction.category.clone()))
-            .collect();
+        assert_eq!(decided.stored, 2);
         assert_eq!(
-            stored,
+            stored_assignments(&mut manager, &vault),
             [
-                (rent().id, category("rent")),
-                (coffee().id, category("canteen"))
+                (rent().id, Assignment::Category(category("rent"))),
+                (coffee().id, Assignment::Category(category("canteen")))
             ]
+        );
+    }
+
+    #[test]
+    fn skipped_row_left_for_next_time_and_later_rows_stored() {
+        let directory = TestDirectory::new("import-skipped");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let mut decider =
+            ScriptedDecider::deciding(vec![Outcome::SkippedForNow, categorized_as("canteen")]);
+
+        let decided =
+            store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
+                .unwrap();
+
+        assert_eq!(
+            decided,
+            DecidedRows {
+                stored: 1,
+                skipped: 1
+            }
+        );
+        assert_eq!(
+            stored_assignments(&mut manager, &vault),
+            [(coffee().id, Assignment::Category(category("canteen")))]
+        );
+        let remaining =
+            not_yet_stored_oldest_first(&mut manager, &vault, vec![rent(), coffee()]).unwrap();
+        assert_eq!(remaining, [rent()]);
+    }
+
+    #[test]
+    fn row_linked_to_stored_group_payment() {
+        let directory = TestDirectory::new("import-paid-known");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let dinner = group_payments::store(&mut manager, &vault, december_dinner(), None).unwrap();
+        let mut decider =
+            ScriptedDecider::deciding(vec![Outcome::PaidForGroupPayment(dinner.id.clone())]);
+
+        store_until_decider_stops(&mut manager, &vault, vec![coffee()], &mut decider).unwrap();
+
+        assert_eq!(
+            stored_assignments(&mut manager, &vault),
+            [(coffee().id, Assignment::GroupPayment(dinner.id))]
+        );
+    }
+
+    #[test]
+    fn row_linked_to_unknown_group_payment_rejected_and_not_stored() {
+        let directory = TestDirectory::new("import-paid-unknown");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let unknown = GroupPaymentId("2026-9".to_string());
+        let mut decider = ScriptedDecider::deciding(vec![Outcome::PaidForGroupPayment(unknown)]);
+
+        let outcome = store_until_decider_stops(&mut manager, &vault, vec![coffee()], &mut decider);
+
+        assert!(matches!(outcome, Err(KakeboError::InvalidArgument(_))));
+        assert!(stored_assignments(&mut manager, &vault).is_empty());
+    }
+
+    #[test]
+    fn new_group_payment_saved_together_with_its_row() {
+        let directory = TestDirectory::new("import-paid-new");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let mut decider =
+            ScriptedDecider::deciding(vec![Outcome::PaidForNewGroupPayment(december_dinner())]);
+
+        store_until_decider_stops(&mut manager, &vault, vec![coffee()], &mut decider).unwrap();
+        std::mem::forget(manager);
+
+        let mut reopened = FileManager::unencrypted(CacheLimits::default());
+        let payments = all_group_payments(&mut reopened, &vault).unwrap();
+        assert_eq!(payments.len(), 1);
+        assert_eq!(
+            stored_assignments(&mut reopened, &vault),
+            [(
+                coffee().id,
+                Assignment::GroupPayment(payments[0].id.clone())
+            )]
+        );
+        assert_eq!(
+            reopened.records::<Person>(&vault.people).unwrap()[0].name,
+            "Linh"
+        );
+    }
+
+    fn repayment_of(bank_amount: &str, day: i8) -> BankTransaction {
+        let mut transfer = bank_transaction(
+            &format!("transfer-{day}"),
+            Date::constant(2026, 12, day),
+            "Linh",
+        );
+        transfer.amount = amount(bank_amount);
+        transfer
+    }
+
+    #[test]
+    fn transfer_for_repayment_recorded_before_adds_no_second_repayment() {
+        let directory = TestDirectory::new("import-repaid-before");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let mut repaid_dinner = december_dinner();
+        repaid_dinner.shares[0].already_repaid = amount("20");
+        let dinner = group_payments::store(&mut manager, &vault, repaid_dinner, None).unwrap();
+        let repaid_by_linh = || Outcome::RepaidBy {
+            person: PersonId(1),
+            covered: vec![dinner.id.clone()],
+        };
+        let mut decider = ScriptedDecider::deciding(vec![repaid_by_linh(), repaid_by_linh()]);
+        let transfers = vec![repayment_of("20", 5), repayment_of("7", 9)];
+
+        store_until_decider_stops(&mut manager, &vault, transfers, &mut decider).unwrap();
+
+        let linked = Assignment::Repayment(RepaidGroupPayments {
+            person: PersonId(1),
+            group_payments: vec![dinner.id.clone()],
+        });
+        assert_eq!(
+            stored_assignments(&mut manager, &vault),
+            [
+                (repayment_of("20", 5).id, linked.clone()),
+                (repayment_of("7", 9).id, linked)
+            ]
+        );
+        let repaid_amounts: Vec<(Decimal, Option<TransactionId>)> =
+            all_repayments(&mut manager, &vault)
+                .unwrap()
+                .into_iter()
+                .map(|repayment| (repayment.amount, repayment.transaction))
+                .collect();
+        assert_eq!(
+            repaid_amounts,
+            [
+                (amount("20"), None),
+                (amount("7"), Some(repayment_of("7", 9).id))
+            ]
+        );
+    }
+
+    #[test]
+    fn transfer_for_open_share_adds_repayment_with_its_transaction() {
+        let directory = TestDirectory::new("import-repaid-open");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let dinner = group_payments::store(&mut manager, &vault, december_dinner(), None).unwrap();
+        let mut decider = ScriptedDecider::deciding(vec![Outcome::RepaidBy {
+            person: PersonId(1),
+            covered: vec![dinner.id.clone()],
+        }]);
+
+        store_until_decider_stops(
+            &mut manager,
+            &vault,
+            vec![repayment_of("25", 5)],
+            &mut decider,
+        )
+        .unwrap();
+
+        assert_eq!(
+            all_repayments(&mut manager, &vault).unwrap(),
+            [Repayment {
+                date: Date::constant(2026, 12, 5),
+                person: PersonId(1),
+                amount: amount("25"),
+                transaction: Some(repayment_of("25", 5).id),
+                settled: vec![SettledAmount {
+                    group_payment: dinner.id,
+                    amount: amount("20"),
+                }],
+            }]
         );
     }
 
@@ -302,11 +616,11 @@ mod tests {
         let mut manager = FileManager::unencrypted(CacheLimits::default());
         let mut decider = ScriptedDecider::choosing(&["rent"]);
 
-        let stored_count =
+        let decided =
             store_until_decider_stops(&mut manager, &vault, vec![rent(), coffee()], &mut decider)
                 .unwrap();
 
-        assert_eq!(stored_count, 1);
+        assert_eq!(decided.stored, 1);
         let remaining =
             not_yet_stored_oldest_first(&mut manager, &vault, vec![rent(), coffee()]).unwrap();
         assert_eq!(remaining, [coffee()]);
