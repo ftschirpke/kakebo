@@ -28,7 +28,9 @@ pub mod account_format;
 pub mod prompt;
 pub mod suggestion;
 
-use suggestion::{choice_to_remember, suggested_category, RememberedChoice};
+use suggestion::{
+    choice_to_remember, is_transfer_suggested, suggested_category, Remembered, RememberedChoice,
+};
 
 const TRANSACTION_ID_BYTES: usize = 8;
 const HASHED_FIELD_SEPARATOR: [u8; 1] = [0];
@@ -57,6 +59,7 @@ pub struct Row<'data> {
     pub transaction: &'data BankTransaction,
     pub categories: &'data [Category],
     pub suggestion: Option<&'data Category>,
+    pub is_transfer_suggested: bool,
     pub people: &'data [Person],
     pub group_payments: &'data [GroupPayment],
     pub repayments: &'data [Repayment],
@@ -120,6 +123,19 @@ pub fn add_category_with_parent(
     Ok(())
 }
 
+fn remember(
+    manager: &mut FileManager,
+    vault: &Vault,
+    remembered: &[RememberedChoice],
+    counterparty: &str,
+    chosen: Remembered,
+) -> Result<(), KakeboError> {
+    if let Some(new_choice) = choice_to_remember(remembered, counterparty, chosen) {
+        manager.append(&vault.remembered_choices, new_choice)?;
+    }
+    Ok(())
+}
+
 fn categorized(
     manager: &mut FileManager,
     vault: &Vault,
@@ -127,10 +143,8 @@ fn categorized(
     counterparty: &str,
     decision: Decision,
 ) -> Result<(Assignment, Option<String>), KakeboError> {
-    let new_choice = choice_to_remember(remembered, counterparty, &decision.category);
-    if let Some(new_choice) = new_choice {
-        manager.append(&vault.remembered_choices, new_choice)?;
-    }
+    let chosen = Remembered::Category(decision.category.clone());
+    remember(manager, vault, remembered, counterparty, chosen)?;
     add_category_with_parent(manager, &vault.categories, &decision.category)?;
     Ok((Assignment::Category(decision.category), decision.note))
 }
@@ -192,6 +206,7 @@ pub fn store_until_decider_stops(
             transaction: &transaction,
             categories: &categories,
             suggestion: suggested_category(&remembered, &transaction.counterparty),
+            is_transfer_suggested: is_transfer_suggested(&remembered, &transaction.counterparty),
             people: &people,
             group_payments: &group_payments,
             repayments: &repayments,
@@ -210,7 +225,12 @@ pub fn store_until_decider_stops(
                 &transaction.counterparty,
                 decision,
             )?,
-            Outcome::TransferBetweenOwnAccounts => (Assignment::Transfer {}, None),
+            Outcome::TransferBetweenOwnAccounts => {
+                let counterparty = &transaction.counterparty;
+                let chosen = Remembered::Transfer {};
+                remember(manager, vault, &remembered, counterparty, chosen)?;
+                (Assignment::Transfer {}, None)
+            }
             Outcome::PaidForGroupPayment(payment) => (known_group_payment(&row, payment)?, None),
             Outcome::PaidForNewGroupPayment(chosen) => {
                 let payment = group_payments::add_unsaved(manager, vault, chosen, None)?;
@@ -483,6 +503,41 @@ mod tests {
             .records::<Category>(&vault.categories)
             .unwrap()
             .is_empty());
+    }
+
+    struct TransferSuggestionRecorder {
+        suggested_per_row: Vec<bool>,
+    }
+
+    impl Decider for TransferSuggestionRecorder {
+        fn decide(&mut self, row: &Row) -> Result<Outcome, KakeboError> {
+            self.suggested_per_row.push(row.is_transfer_suggested);
+            Ok(Outcome::TransferBetweenOwnAccounts)
+        }
+    }
+
+    #[test]
+    fn transfer_suggested_for_counterparty_of_earlier_transfer() {
+        let directory = TestDirectory::new("import-transfer-suggested");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let december =
+            |id: &str, day: i8| bank_transaction(id, Date::constant(2026, 12, day), "PayPal");
+        let mut decider = TransferSuggestionRecorder {
+            suggested_per_row: Vec::new(),
+        };
+
+        let undecided = vec![december("a1", 2), december("b2", 9)];
+        store_until_decider_stops(&mut manager, &vault, undecided, &mut decider).unwrap();
+
+        assert_eq!(decider.suggested_per_row, [false, true]);
+        assert_eq!(
+            manager
+                .records::<RememberedChoice>(&vault.remembered_choices)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

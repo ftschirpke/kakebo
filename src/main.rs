@@ -35,6 +35,7 @@ mod group_payments;
 mod import;
 mod menu;
 mod overview;
+mod removal;
 #[cfg(test)]
 mod test_support;
 mod types;

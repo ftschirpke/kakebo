@@ -77,7 +77,7 @@ struct OpenFile {
     path: PathBuf,
     records: Box<dyn RecordList>,
     approximate_bytes: u64,
-    has_unsaved_records: bool,
+    has_unsaved_changes: bool,
 }
 
 impl OpenFile {
@@ -91,7 +91,7 @@ impl OpenFile {
             path: path.to_owned(),
             records: Box::new(records),
             approximate_bytes: content.len() as u64,
-            has_unsaved_records: false,
+            has_unsaved_changes: false,
         })
     }
 
@@ -110,15 +110,32 @@ impl OpenFile {
             .ok_or_else(|| holds_other_record_type(&self.path))?;
         self.approximate_bytes += size_of::<T>() as u64;
         records.push(record);
-        self.has_unsaved_records = true;
+        self.has_unsaved_changes = true;
         Ok(())
     }
 
+    fn remove_matching<T: Record>(
+        &mut self,
+        is_removed: impl Fn(&T) -> bool,
+    ) -> Result<Vec<T>, KakeboError> {
+        let records: &mut Vec<T> = self
+            .records
+            .as_any_mut()
+            .downcast_mut()
+            .ok_or_else(|| holds_other_record_type(&self.path))?;
+        let (removed, kept) = std::mem::take(records)
+            .into_iter()
+            .partition(|record| is_removed(record));
+        *records = kept;
+        self.has_unsaved_changes |= !removed.is_empty();
+        Ok(removed)
+    }
+
     fn save(&mut self, storage: &Storage) -> Result<(), KakeboError> {
-        if self.has_unsaved_records {
+        if self.has_unsaved_changes {
             let stored = storage.stored_form_of(&self.records.serialized()?)?;
             write_atomically(&self.path, &stored)?;
-            self.has_unsaved_records = false;
+            self.has_unsaved_changes = false;
         }
         Ok(())
     }
@@ -203,6 +220,15 @@ impl FileManager {
     pub fn append<T: Record>(&mut self, path: &Path, record: T) -> Result<(), KakeboError> {
         self.most_recently_used::<T>(path)?.append(record)?;
         self.close_least_recently_used_over_limits()
+    }
+
+    pub fn remove_matching<T: Record>(
+        &mut self,
+        path: &Path,
+        is_removed: impl Fn(&T) -> bool,
+    ) -> Result<Vec<T>, KakeboError> {
+        self.most_recently_used::<T>(path)?
+            .remove_matching(is_removed)
     }
 
     pub fn save_all(&mut self) -> Result<(), KakeboError> {
@@ -499,5 +525,71 @@ mod tests {
             other.records::<Category>(&path),
             Err(KakeboError::Decryption(_))
         ));
+    }
+
+    #[test]
+    fn encrypted_file_emptied_by_removal_still_loads() {
+        let directory = TestDirectory::new("manager-encrypted-remove");
+        let path = directory.file("categories.jsonl.age");
+        let locked_key = encrypted_file_with_groceries(&path);
+        let unlocked = || VaultKey::unlocked_with(PASSWORD, &locked_key).unwrap();
+        let mut manager = FileManager::encrypted(CacheLimits::default(), unlocked());
+
+        let removed = manager.remove_matching(&path, |_: &Category| true).unwrap();
+        drop(manager);
+
+        let mut reopened = FileManager::encrypted(CacheLimits::default(), unlocked());
+        assert_eq!(removed, [category("groceries")]);
+        assert!(reopened.records::<Category>(&path).unwrap().is_empty());
+    }
+
+    const THREE_CATEGORY_LINES: &str = "\"groceries\"\n\"rent\"\n\"restaurant\"\n";
+
+    #[test]
+    fn removed_record_gone_after_save_and_other_lines_unchanged() {
+        let directory = TestDirectory::new("manager-remove");
+        let path = directory.file("categories.jsonl");
+        write_atomically(&path, THREE_CATEGORY_LINES.as_bytes()).unwrap();
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+
+        let removed = manager
+            .remove_matching(&path, |stored: &Category| *stored == category("rent"))
+            .unwrap();
+        manager.save_all().unwrap();
+
+        assert_eq!(removed, [category("rent")]);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "\"groceries\"\n\"restaurant\"\n"
+        );
+    }
+
+    #[test]
+    fn removal_without_match_leaves_file_unwritten() {
+        let directory = TestDirectory::new("manager-remove-nothing");
+        let path = directory.file("categories.jsonl");
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+
+        let removed = manager
+            .remove_matching(&path, |stored: &Category| *stored == category("rent"))
+            .unwrap();
+        manager.save_all().unwrap();
+
+        assert!(removed.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn file_emptied_by_removal_still_loads() {
+        let directory = TestDirectory::new("manager-remove-all");
+        let path = directory.file("categories.jsonl");
+        write_atomically(&path, THREE_CATEGORY_LINES.as_bytes()).unwrap();
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+
+        manager.remove_matching(&path, |_: &Category| true).unwrap();
+        drop(manager);
+
+        let mut reopened = FileManager::unencrypted(CacheLimits::default());
+        assert!(reopened.records::<Category>(&path).unwrap().is_empty());
     }
 }

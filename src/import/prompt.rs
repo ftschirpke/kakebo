@@ -42,6 +42,7 @@ impl Decider for PromptDecider {
                 row.categories,
                 row.suggestion,
                 &[group_option, TRANSFER, SKIP_FOR_NOW],
+                row.is_transfer_suggested.then_some(TRANSFER),
             )?;
             let outcome = match picked {
                 None => return Ok(Outcome::Stopped),
@@ -231,7 +232,7 @@ pub fn category(
     categories: &[Category],
     suggestion: Option<&Category>,
 ) -> Result<Option<Category>, KakeboError> {
-    match top_level_pick(categories, suggestion, &[])? {
+    match top_level_pick(categories, suggestion, &[], None)? {
         Some(Picked::Category(pick)) => completed_category(pick, categories, suggestion),
         _ => Ok(None),
     }
@@ -248,6 +249,7 @@ fn top_level_pick(
     categories: &[Category],
     suggestion: Option<&Category>,
     other_options: &[&'static str],
+    suggested_other_option: Option<&'static str>,
 ) -> Result<Option<Picked>, KakeboError> {
     let top_level = top_level_categories(categories);
     let options: Vec<&str> = top_level
@@ -264,7 +266,7 @@ fn top_level_pick(
             .as_ref()
             .map(|category| category.0.as_str()),
     };
-    let cursor = position_or_first(&options, preselected);
+    let cursor = position_or_first(&options, suggested_other_option.or(preselected));
     let selection = Select::new("Category", options)
         .with_starting_cursor(cursor)
         .prompt_skippable()?;

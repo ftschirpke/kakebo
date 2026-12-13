@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use inquire::{Password, Select, Text};
-use jiff::ZonedDateTime;
+use inquire::{Confirm, Password, Select, Text};
+use jiff::{civil::Date, ZonedDateTime};
 
 use crate::{
     entries::transaction::{AccountId, Transaction},
@@ -14,6 +14,7 @@ use crate::{
         prompt::PromptDecider,
     },
     overview::{self, MonthlyOverview},
+    removal,
     vault::Vault,
     vault_key::VaultKey,
 };
@@ -21,6 +22,7 @@ use crate::{
 const IMPORT_CSV: &str = "Import CSV";
 const NEW_GROUP_PAYMENT: &str = "New group payment";
 const MONTHLY_OVERVIEW: &str = "Monthly overview";
+const REMOVE_TRANSACTION: &str = "Remove transaction";
 const QUIT: &str = "Quit";
 const MONTH_LABEL_FORMAT: &str = "%Y-%m";
 const HOME_PREFIX: &str = "~/";
@@ -50,11 +52,18 @@ pub fn unlocked_or_new_key(vault: &Vault) -> Result<VaultKey, KakeboError> {
 
 pub fn run(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
     loop {
-        let actions = vec![IMPORT_CSV, NEW_GROUP_PAYMENT, MONTHLY_OVERVIEW, QUIT];
+        let actions = vec![
+            IMPORT_CSV,
+            NEW_GROUP_PAYMENT,
+            MONTHLY_OVERVIEW,
+            REMOVE_TRANSACTION,
+            QUIT,
+        ];
         let outcome = match Select::new("kakebo", actions).prompt_skippable()? {
             Some(IMPORT_CSV) => import_csv_at_prompted_path(manager, vault),
             Some(NEW_GROUP_PAYMENT) => new_group_payment(manager, vault),
             Some(MONTHLY_OVERVIEW) => show_monthly_overview(manager, vault),
+            Some(REMOVE_TRANSACTION) => remove_transaction(manager, vault),
             _ => return Ok(()),
         };
         if let Err(error) = outcome {
@@ -93,28 +102,59 @@ pub fn import_v1_group_export(
     Ok(())
 }
 
-fn show_monthly_overview(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
+fn prompted_month(vault: &Vault) -> Result<Option<Date>, KakeboError> {
     let months = vault.months_with_transactions_newest_first()?;
     if months.is_empty() {
         println!("No transactions stored yet.");
-        return Ok(());
+        return Ok(None);
     }
     let labels: Vec<String> = months
         .iter()
         .map(|month| month.strftime(MONTH_LABEL_FORMAT).to_string())
         .collect();
     let Some(chosen) = Select::new("Month", labels.clone()).prompt_skippable()? else {
+        return Ok(None);
+    };
+    let position = labels.iter().position(|label| *label == chosen);
+    Ok(position.map(|position| months[position]))
+}
+
+fn show_monthly_overview(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
+    let Some(month) = prompted_month(vault)? else {
         return Ok(());
     };
-    let chosen_months = months
-        .iter()
-        .zip(&labels)
-        .filter(|(_, label)| **label == chosen);
     let all_group_payments = group_payments::links::all_group_payments(manager, vault)?;
-    for (month, _) in chosen_months {
-        let transactions = manager.records::<Transaction>(&vault.transactions_of_month(*month))?;
-        let overview = MonthlyOverview::of(transactions, &all_group_payments)?;
-        println!("\n{}\n", overview::render(*month, &overview));
+    let transactions = manager.records::<Transaction>(&vault.transactions_of_month(month))?;
+    let overview = MonthlyOverview::of(transactions, &all_group_payments)?;
+    println!("\n{}\n", overview::render(month, &overview));
+    Ok(())
+}
+
+fn remove_transaction(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> {
+    let Some(month) = prompted_month(vault)? else {
+        return Ok(());
+    };
+    let rows = removal::rows_last_stored_first(manager, vault, month)?;
+    if rows.is_empty() {
+        println!("No transactions stored in that month.");
+        return Ok(());
+    }
+    let Some(row) = Select::new("Remove (last stored first)", rows).prompt_skippable()? else {
+        return Ok(());
+    };
+    let confirmed = Confirm::new(&format!("Remove {row}"))
+        .with_default(false)
+        .prompt_skippable()?;
+    if confirmed != Some(true) {
+        println!("Nothing removed.");
+        return Ok(());
+    }
+    match removal::remove_transaction(manager, vault, month, &row.id)? {
+        Some(removed) => println!(
+            "Removed, with {} repayment record(s). Import its CSV again to decide it anew.",
+            removed.repayments.len()
+        ),
+        None => println!("Nothing removed."),
     }
     Ok(())
 }
