@@ -1,10 +1,13 @@
 use inquire::{Confirm, MultiSelect, Select, Text};
+use rust_decimal::Decimal;
 
 use super::{Decider, Outcome, Row};
 use crate::{
     entries::{
         group_payment::Person,
-        transaction::{subcategories_of, top_level_categories, Category, Decision},
+        transaction::{
+            rest_outside_parts, subcategories_of, top_level_categories, Category, Decision, Part,
+        },
     },
     errors::KakeboError,
     group_payments::{
@@ -20,6 +23,7 @@ use crate::{
 const NEW_CATEGORY: &str = "Add new category";
 const NO_SUBCATEGORY: &str = "No subcategory";
 const NEW_SUBCATEGORY: &str = "Add new subcategory";
+const SPLIT: &str = "Split across subcategories";
 const PAID_FOR_GROUP: &str = "Group payment (paid for others)";
 const REPAID_BY_PERSON: &str = "Repayment of group payment";
 const TRANSFER: &str = "Transfer between own accounts";
@@ -60,14 +64,104 @@ impl Decider for PromptDecider {
 }
 
 fn categorized(pick: CategoryPick, row: &Row) -> Result<Option<Outcome>, KakeboError> {
-    let Some(category) = completed_category(pick, row.categories, row.suggestion)? else {
-        return Ok(None);
+    let completed = completed_category(pick, row.categories, row.suggestion, SplitOption::Offered)?;
+    let (category, parts) = match completed {
+        None => return Ok(None),
+        Some(Completed::Category(category)) => (category, Vec::new()),
+        Some(Completed::SplitOf(main)) => match split_parts(&main, row)? {
+            Some(parts) => (main, parts),
+            None => return Ok(None),
+        },
     };
     let Some(note) = Text::new("Note (optional)").prompt_skippable()? else {
         return Ok(None);
     };
     let note = Some(note.trim().to_string()).filter(|note| !note.is_empty());
-    Ok(Some(Outcome::Categorized(Decision { category, note })))
+    Ok(Some(Outcome::Categorized(Decision {
+        category,
+        parts,
+        note,
+    })))
+}
+
+fn typed_part_amount(answer: &str, rest: Decimal) -> Option<Decimal> {
+    let typed: Decimal = answer.trim().replace(',', ".").parse().ok()?;
+    let fits = typed > Decimal::ZERO && typed <= rest;
+    fits.then_some(typed)
+}
+
+fn part_amount(rest: Decimal) -> Result<Option<Decimal>, KakeboError> {
+    loop {
+        let question = format!("Amount (up to {rest})");
+        let Some(answer) = Text::new(&question).prompt_skippable()? else {
+            return Ok(None);
+        };
+        match typed_part_amount(&answer, rest) {
+            Some(typed) => return Ok(Some(typed)),
+            None => println!("Not an amount between 0 and {rest}: {answer}"),
+        }
+    }
+}
+
+fn part_category(
+    main: &Category,
+    unused_subcategories: &[Category],
+    done: &str,
+) -> Result<Option<PartPick>, KakeboError> {
+    let options: Vec<&str> = unused_subcategories
+        .iter()
+        .map(Category::name_within_parent)
+        .chain([NEW_SUBCATEGORY, done])
+        .collect();
+    let Some(selected) = Select::new("Part", options).prompt_skippable()? else {
+        return Ok(None);
+    };
+    if selected == done {
+        return Ok(Some(PartPick::Done));
+    }
+    let name = match selected {
+        NEW_SUBCATEGORY => Text::new("New subcategory").prompt_skippable()?,
+        existing => Some(existing.to_string()),
+    };
+    match name {
+        Some(name) => Ok(Some(PartPick::Subcategory(main.subcategory(&name)?))),
+        None => Ok(Some(PartPick::Again)),
+    }
+}
+
+enum PartPick {
+    Subcategory(Category),
+    Again,
+    Done,
+}
+
+fn split_parts(main: &Category, row: &Row) -> Result<Option<Vec<Part>>, KakeboError> {
+    let bank_amount = row.transaction.amount;
+    let subcategories = subcategories_of(row.categories, main);
+    let mut parts: Vec<Part> = Vec::new();
+    loop {
+        let rest = rest_outside_parts(bank_amount, &parts).abs();
+        let done = format!("Done ({rest} stays on {})", main.0);
+        let is_used = |category: &Category| parts.iter().any(|part| part.category == *category);
+        let unused: Vec<Category> = subcategories
+            .iter()
+            .filter(|subcategory| !is_used(subcategory))
+            .cloned()
+            .collect();
+        let category = match part_category(main, &unused, &done)? {
+            None => return Ok(None),
+            Some(PartPick::Done) => return Ok(Some(parts)),
+            Some(PartPick::Again) => continue,
+            Some(PartPick::Subcategory(category)) => category,
+        };
+        if is_used(&category) {
+            println!("{} already has a part.", category.0);
+            continue;
+        }
+        if let Some(typed) = part_amount(rest)? {
+            parts.push(Part::of_typed_amount(category, typed, bank_amount));
+        }
+    }
 }
 
 fn candidate_label(candidate: &PaymentCandidate) -> String {
@@ -232,10 +326,24 @@ pub fn category(
     categories: &[Category],
     suggestion: Option<&Category>,
 ) -> Result<Option<Category>, KakeboError> {
-    match top_level_pick(categories, suggestion, &[], None)? {
-        Some(Picked::Category(pick)) => completed_category(pick, categories, suggestion),
+    let Some(Picked::Category(pick)) = top_level_pick(categories, suggestion, &[], None)? else {
+        return Ok(None);
+    };
+    match completed_category(pick, categories, suggestion, SplitOption::Hidden)? {
+        Some(Completed::Category(category)) => Ok(Some(category)),
         _ => Ok(None),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitOption {
+    Offered,
+    Hidden,
+}
+
+enum Completed {
+    Category(Category),
+    SplitOf(Category),
 }
 
 fn unknown_suggestion<'suggestion>(
@@ -299,7 +407,8 @@ fn completed_category(
     pick: CategoryPick,
     categories: &[Category],
     suggestion: Option<&Category>,
-) -> Result<Option<Category>, KakeboError> {
+    split_option: SplitOption,
+) -> Result<Option<Completed>, KakeboError> {
     let chosen = match pick {
         CategoryPick::Known(known) => Some(known),
         CategoryPick::New => new_category(categories, suggestion)?,
@@ -309,22 +418,25 @@ fn completed_category(
     };
     let subcategories = subcategories_of(categories, &chosen);
     if subcategories.is_empty() {
-        return Ok(Some(chosen));
+        return Ok(Some(Completed::Category(chosen)));
     }
     let suggested_here =
         suggestion.filter(|suggested| suggested.parent().as_ref() == Some(&chosen));
-    subcategory(chosen, &subcategories, suggested_here)
+    subcategory(chosen, &subcategories, suggested_here, split_option)
 }
 
 fn subcategory(
     parent: Category,
     subcategories: &[Category],
     suggestion: Option<&Category>,
-) -> Result<Option<Category>, KakeboError> {
+    split_option: SplitOption,
+) -> Result<Option<Completed>, KakeboError> {
+    let split = (split_option == SplitOption::Offered).then_some(SPLIT);
     let options: Vec<&str> = [NO_SUBCATEGORY]
         .into_iter()
         .chain(subcategories.iter().map(Category::name_within_parent))
         .chain([NEW_SUBCATEGORY])
+        .chain(split)
         .collect();
     let cursor = position_or_first(&options, suggestion.map(Category::name_within_parent));
     let selection = Select::new("Subcategory", options)
@@ -333,14 +445,16 @@ fn subcategory(
     let Some(selected) = selection else {
         return Ok(None);
     };
-    match selected {
-        NO_SUBCATEGORY => Ok(Some(parent)),
+    let category = match selected {
+        SPLIT => return Ok(Some(Completed::SplitOf(parent))),
+        NO_SUBCATEGORY => Some(parent),
         NEW_SUBCATEGORY => Text::new("New subcategory")
             .prompt_skippable()?
             .map(|name| parent.subcategory(&name))
-            .transpose(),
-        existing => Ok(Some(parent.subcategory(existing)?)),
-    }
+            .transpose()?,
+        existing => Some(parent.subcategory(existing)?),
+    };
+    Ok(category.map(Completed::Category))
 }
 
 #[cfg(test)]
@@ -353,6 +467,21 @@ mod tests {
         group_payments::test_support::amount,
         test_support::category as category_named,
     };
+
+    #[test]
+    fn typed_part_amount_accepted_up_to_rest_with_comma_or_point() {
+        let rest = Decimal::new(4250, 2);
+
+        assert_eq!(
+            typed_part_amount(" 12,40 ", rest),
+            Some(Decimal::new(1240, 2))
+        );
+        assert_eq!(typed_part_amount("42.50", rest), Some(rest));
+        assert_eq!(typed_part_amount("42.51", rest), None);
+        assert_eq!(typed_part_amount("0", rest), None);
+        assert_eq!(typed_part_amount("-3", rest), None);
+        assert_eq!(typed_part_amount("abc", rest), None);
+    }
 
     #[test]
     fn cursor_starts_on_preselected_option() {

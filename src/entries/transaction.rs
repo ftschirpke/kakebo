@@ -85,9 +85,50 @@ impl BankTransaction {
         Transaction {
             bank: self,
             assignment,
+            parts: Vec::new(),
             note,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Part {
+    pub category: Category,
+    pub amount: Decimal,
+}
+
+impl Part {
+    pub fn of_typed_amount(category: Category, typed: Decimal, bank_amount: Decimal) -> Self {
+        let amount = if bank_amount.is_sign_negative() {
+            -typed.abs()
+        } else {
+            typed.abs()
+        };
+        Self { category, amount }
+    }
+}
+
+pub fn rest_outside_parts(bank_amount: Decimal, parts: &[Part]) -> Decimal {
+    bank_amount - parts.iter().map(|part| part.amount).sum::<Decimal>()
+}
+
+pub fn rejected_split(main: &Category, bank_amount: Decimal, parts: &[Part]) -> Option<String> {
+    let has_foreign_part = parts
+        .iter()
+        .any(|part| part.category.parent().as_ref() != Some(main));
+    if has_foreign_part {
+        return Some(format!("every part must be a subcategory of {}", main.0));
+    }
+    let wrong_sign = parts.iter().any(|part| {
+        part.amount.is_zero() || part.amount.is_sign_negative() != bank_amount.is_sign_negative()
+    });
+    let rest = rest_outside_parts(bank_amount, parts);
+    let exceeds_total =
+        !rest.is_zero() && rest.is_sign_negative() != bank_amount.is_sign_negative();
+    if wrong_sign || exceeds_total {
+        return Some(format!("parts do not fit into {bank_amount}"));
+    }
+    None
 }
 
 impl Display for BankTransaction {
@@ -103,6 +144,7 @@ impl Display for BankTransaction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub category: Category,
+    pub parts: Vec<Part>,
     pub note: Option<String>,
 }
 
@@ -127,6 +169,8 @@ pub struct Transaction {
     pub bank: BankTransaction,
     #[serde(flatten)]
     pub assignment: Assignment,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -276,6 +320,72 @@ mod tests {
                 transaction
             );
         }
+    }
+
+    fn part(subcategory: &str, amount_in_cents: i64) -> Part {
+        Part {
+            category: category(subcategory),
+            amount: Decimal::new(amount_in_cents, 2),
+        }
+    }
+
+    #[test]
+    fn parts_stored_between_category_and_note() {
+        let mut split = grocery_purchase();
+        split.parts = vec![
+            part("groceries/fruit", -1240),
+            part("groceries/sweets", -610),
+        ];
+        split.note = Some("Wocheneinkauf".to_string());
+        let expected_ending = concat!(
+            r#""category":"groceries","parts":["#,
+            r#"{"category":"groceries/fruit","amount":"-12.40"},"#,
+            r#"{"category":"groceries/sweets","amount":"-6.10"}],"#,
+            r#""note":"Wocheneinkauf"}"#
+        );
+
+        let line = serde_json::to_string(&split).unwrap();
+
+        assert_eq!(line, format!("{STORED_BANK_FIELDS}{expected_ending}"));
+        assert_eq!(serde_json::from_str::<Transaction>(&line).unwrap(), split);
+    }
+
+    #[test]
+    fn typed_part_amount_gets_sign_of_bank_amount() {
+        let typed = Decimal::new(1240, 2);
+        let spent =
+            Part::of_typed_amount(category("groceries/fruit"), typed, Decimal::new(-4250, 2));
+        let refunded =
+            Part::of_typed_amount(category("groceries/fruit"), typed, Decimal::new(4250, 2));
+
+        assert_eq!(spent.amount, Decimal::new(-1240, 2));
+        assert_eq!(refunded.amount, typed);
+    }
+
+    #[test]
+    fn split_accepted_up_to_bank_amount_within_main_category() {
+        let groceries = category("groceries");
+        let total = Decimal::new(-4250, 2);
+        let fitting = [
+            part("groceries/fruit", -1240),
+            part("groceries/sweets", -3010),
+        ];
+        let too_much = [part("groceries/fruit", -4251)];
+        let refund_in_purchase = [part("groceries/fruit", 100)];
+        let foreign = [part("rent/garage", -100)];
+        let top_level = [part("groceries", -100)];
+
+        assert_eq!(rest_outside_parts(total, &fitting), Decimal::ZERO);
+        assert_eq!(
+            rest_outside_parts(total, &fitting[..1]),
+            Decimal::new(-3010, 2)
+        );
+        assert_eq!(rejected_split(&groceries, total, &fitting), None);
+        assert_eq!(rejected_split(&groceries, total, &[]), None);
+        assert!(rejected_split(&groceries, total, &too_much).is_some());
+        assert!(rejected_split(&groceries, total, &refund_in_purchase).is_some());
+        assert!(rejected_split(&groceries, total, &foreign).is_some());
+        assert!(rejected_split(&groceries, total, &top_level).is_some());
     }
 
     #[test]

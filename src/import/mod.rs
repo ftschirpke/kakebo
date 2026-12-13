@@ -6,8 +6,8 @@ use crate::{
     entries::{
         group_payment::{GroupPayment, GroupPaymentId, Person, PersonId, Repayment},
         transaction::{
-            AccountId, Assignment, BankTransaction, Category, Decision, RepaidGroupPayments,
-            Transaction, TransactionId,
+            rejected_split, AccountId, Assignment, BankTransaction, Category, Decision, Part,
+            RepaidGroupPayments, Transaction, TransactionId,
         },
     },
     errors::KakeboError,
@@ -140,13 +140,46 @@ fn categorized(
     manager: &mut FileManager,
     vault: &Vault,
     remembered: &[RememberedChoice],
-    counterparty: &str,
+    transaction: &BankTransaction,
     decision: Decision,
-) -> Result<(Assignment, Option<String>), KakeboError> {
+) -> Result<Decided, KakeboError> {
+    let rejection = rejected_split(&decision.category, transaction.amount, &decision.parts);
+    if let Some(rejection) = rejection {
+        return Err(KakeboError::InvalidArgument(rejection));
+    }
     let chosen = Remembered::Category(decision.category.clone());
-    remember(manager, vault, remembered, counterparty, chosen)?;
+    remember(
+        manager,
+        vault,
+        remembered,
+        &transaction.counterparty,
+        chosen,
+    )?;
     add_category_with_parent(manager, &vault.categories, &decision.category)?;
-    Ok((Assignment::Category(decision.category), decision.note))
+    for part in &decision.parts {
+        add_category_with_parent(manager, &vault.categories, &part.category)?;
+    }
+    Ok(Decided {
+        assignment: Assignment::Category(decision.category),
+        parts: decision.parts,
+        note: decision.note,
+    })
+}
+
+struct Decided {
+    assignment: Assignment,
+    parts: Vec<Part>,
+    note: Option<String>,
+}
+
+impl Decided {
+    fn unsplit(assignment: Assignment) -> Self {
+        Self {
+            assignment,
+            parts: Vec::new(),
+            note: None,
+        }
+    }
 }
 
 fn repaid(
@@ -212,36 +245,38 @@ pub fn store_until_decider_stops(
             repayments: &repayments,
             links: &links,
         };
-        let (assignment, note) = match decider.decide(&row)? {
+        let row_decision = match decider.decide(&row)? {
             Outcome::Stopped => break,
             Outcome::SkippedForNow => {
                 decided.skipped += 1;
                 continue;
             }
-            Outcome::Categorized(decision) => categorized(
-                manager,
-                vault,
-                &remembered,
-                &transaction.counterparty,
-                decision,
-            )?,
+            Outcome::Categorized(decision) => {
+                categorized(manager, vault, &remembered, &transaction, decision)?
+            }
             Outcome::TransferBetweenOwnAccounts => {
                 let counterparty = &transaction.counterparty;
                 let chosen = Remembered::Transfer {};
                 remember(manager, vault, &remembered, counterparty, chosen)?;
-                (Assignment::Transfer {}, None)
+                Decided::unsplit(Assignment::Transfer {})
             }
-            Outcome::PaidForGroupPayment(payment) => (known_group_payment(&row, payment)?, None),
+            Outcome::PaidForGroupPayment(payment) => {
+                Decided::unsplit(known_group_payment(&row, payment)?)
+            }
             Outcome::PaidForNewGroupPayment(chosen) => {
                 let payment = group_payments::add_unsaved(manager, vault, chosen, None)?;
-                (Assignment::GroupPayment(payment.id), None)
+                Decided::unsplit(Assignment::GroupPayment(payment.id))
             }
             Outcome::RepaidBy { person, covered } => {
-                (repaid(manager, vault, &row, person, covered)?, None)
+                Decided::unsplit(repaid(manager, vault, &row, person, covered)?)
             }
         };
         let month_file = vault.transactions_of_month(transaction.booking_date);
-        manager.append(&month_file, transaction.assigned(assignment, note))?;
+        let stored = Transaction {
+            parts: row_decision.parts,
+            ..transaction.assigned(row_decision.assignment, row_decision.note)
+        };
+        manager.append(&month_file, stored)?;
         manager.save_all()?;
         decided.stored += 1;
     }
@@ -274,8 +309,70 @@ mod tests {
     fn categorized_as(name: &str) -> Outcome {
         Outcome::Categorized(Decision {
             category: category(name),
+            parts: Vec::new(),
             note: None,
         })
+    }
+
+    fn groceries_split_into(parts: &[(&str, i64)]) -> Outcome {
+        Outcome::Categorized(Decision {
+            category: category("groceries"),
+            parts: parts
+                .iter()
+                .map(|(subcategory, amount_in_cents)| Part {
+                    category: category(subcategory),
+                    amount: Decimal::new(*amount_in_cents, 2),
+                })
+                .collect(),
+            note: None,
+        })
+    }
+
+    #[test]
+    fn split_stored_with_parts_and_new_subcategories() {
+        let directory = TestDirectory::new("import-split");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let split = groceries_split_into(&[("groceries/fruit", -1240), ("groceries/sweets", -610)]);
+        let mut decider = ScriptedDecider::deciding(vec![split]);
+
+        store_until_decider_stops(&mut manager, &vault, vec![coffee()], &mut decider).unwrap();
+
+        let stored = manager
+            .records::<Transaction>(&december_file(&vault))
+            .unwrap()[0]
+            .clone();
+        assert_eq!(
+            stored.assignment,
+            Assignment::Category(category("groceries"))
+        );
+        assert_eq!(stored.parts.len(), 2);
+        assert_eq!(stored.parts[0].category, category("groceries/fruit"));
+        assert_eq!(
+            manager.records::<Category>(&vault.categories).unwrap(),
+            [
+                category("groceries"),
+                category("groceries/fruit"),
+                category("groceries/sweets")
+            ]
+        );
+    }
+
+    #[test]
+    fn split_exceeding_bank_amount_rejected_and_nothing_stored() {
+        let directory = TestDirectory::new("import-split-too-much");
+        let vault = vault_in(&directory);
+        let mut manager = FileManager::unencrypted(CacheLimits::default());
+        let too_much = groceries_split_into(&[("groceries/fruit", -100000)]);
+        let mut decider = ScriptedDecider::deciding(vec![too_much]);
+
+        let outcome = store_until_decider_stops(&mut manager, &vault, vec![coffee()], &mut decider);
+
+        assert!(matches!(outcome, Err(KakeboError::InvalidArgument(_))));
+        assert!(manager
+            .records::<Transaction>(&december_file(&vault))
+            .unwrap()
+            .is_empty());
     }
 
     impl ScriptedDecider {

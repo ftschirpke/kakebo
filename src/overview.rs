@@ -6,7 +6,7 @@ use rust_decimal::{prelude::ToPrimitive, Decimal};
 use crate::{
     entries::{
         group_payment::{GroupPayment, GroupPaymentId},
-        transaction::{Assignment, Category, Transaction},
+        transaction::{rest_outside_parts, Assignment, Category, Transaction},
     },
     errors::KakeboError,
 };
@@ -51,6 +51,20 @@ fn paid_group_payment<'payments>(
     })
 }
 
+fn split_amounts<'transaction>(
+    transaction: &'transaction Transaction,
+    main: &'transaction Category,
+) -> Vec<(&'transaction Category, Decimal)> {
+    let parts = &transaction.parts;
+    let rest = rest_outside_parts(transaction.bank.amount, parts);
+    let is_rest_counted = parts.is_empty() || !rest.is_zero();
+    parts
+        .iter()
+        .map(|part| (&part.category, part.amount))
+        .chain(is_rest_counted.then_some((main, rest)))
+        .collect()
+}
+
 impl MonthlyOverview {
     pub fn of(
         transactions: &[Transaction],
@@ -63,13 +77,13 @@ impl MonthlyOverview {
         let mut transfer_balance = Decimal::ZERO;
         for transaction in transactions {
             let bank_amount = transaction.bank.amount;
-            let (category, own_amount) = match &transaction.assignment {
-                Assignment::Category(category) => (category, bank_amount),
+            let amounts_by_category = match &transaction.assignment {
+                Assignment::Category(category) => split_amounts(transaction, category),
                 Assignment::GroupPayment(payment) => {
                     let payment = paid_group_payment(transaction, payment, group_payments)?;
                     let own_amount = payment.user_part_of(bank_amount);
                     lent += own_amount - bank_amount;
-                    (&payment.category, own_amount)
+                    vec![(&payment.category, own_amount)]
                 }
                 Assignment::Repayment(_) => {
                     repaid += bank_amount;
@@ -80,15 +94,17 @@ impl MonthlyOverview {
                     continue;
                 }
             };
-            let (top_level, subcategory) = match category.parent() {
-                Some(parent) => (parent, category.name_within_parent()),
-                None => (category.clone(), NO_SUBCATEGORY_LABEL),
-            };
-            *balance_by_subcategory
-                .entry(top_level)
-                .or_default()
-                .entry(subcategory.to_string())
-                .or_default() += own_amount;
+            for (category, own_amount) in amounts_by_category {
+                let (top_level, subcategory) = match category.parent() {
+                    Some(parent) => (parent, category.name_within_parent()),
+                    None => (category.clone(), NO_SUBCATEGORY_LABEL),
+                };
+                *balance_by_subcategory
+                    .entry(top_level)
+                    .or_default()
+                    .entry(subcategory.to_string())
+                    .or_default() += own_amount;
+            }
         }
 
         let mut income = Decimal::ZERO;
@@ -234,7 +250,7 @@ mod tests {
     use crate::{
         entries::{
             group_payment::{PersonId, Share},
-            transaction::RepaidGroupPayments,
+            transaction::{Part, RepaidGroupPayments},
         },
         test_support::{bank_transaction, category},
     };
@@ -283,6 +299,42 @@ mod tests {
             assignment,
             ..transaction(amount_in_cents, "unused")
         }
+    }
+
+    fn split(amount_in_cents: i64, parts: &[(&str, i64)]) -> Transaction {
+        Transaction {
+            parts: parts
+                .iter()
+                .map(|(subcategory, part_in_cents)| Part {
+                    category: category(subcategory),
+                    amount: Decimal::new(*part_in_cents, 2),
+                })
+                .collect(),
+            ..transaction(amount_in_cents, "groceries")
+        }
+    }
+
+    #[test]
+    fn split_parts_count_under_subcategories_and_rest_under_main() {
+        let transactions = [
+            split(
+                -5000,
+                &[("groceries/fruit", -1200), ("groceries/sweets", -800)],
+            ),
+            split(-1000, &[("groceries/fruit", -1000)]),
+        ];
+
+        let overview = MonthlyOverview::of(&transactions, &[]).unwrap();
+
+        assert_eq!(overview.spent, euros(60));
+        assert_eq!(
+            overview.spending_largest_first[0].spent_by_subcategory,
+            [
+                (NO_SUBCATEGORY_LABEL.to_string(), euros(30)),
+                ("fruit".to_string(), euros(22)),
+                ("sweets".to_string(), euros(8)),
+            ]
+        );
     }
 
     #[test]
