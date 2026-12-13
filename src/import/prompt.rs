@@ -46,7 +46,8 @@ impl Decider for PromptDecider {
             let picked = top_level_pick(
                 row.categories,
                 row.suggestion,
-                &[group_option, TRANSFER, SKIP_FOR_NOW],
+                &[TRANSFER],
+                &[group_option, SKIP_FOR_NOW],
                 row.is_transfer_suggested.then_some(TRANSFER),
             )?;
             let outcome = match picked {
@@ -363,7 +364,8 @@ pub fn category(
     categories: &[Category],
     suggestion: Option<&Category>,
 ) -> Result<Option<Category>, KakeboError> {
-    let Some(Picked::Category(pick)) = top_level_pick(categories, suggestion, &[], None)? else {
+    let Some(Picked::Category(pick)) = top_level_pick(categories, suggestion, &[], &[], None)?
+    else {
         return Ok(None);
     };
     match completed_category(pick, categories, suggestion, SplitOption::Hidden)? {
@@ -393,15 +395,17 @@ fn unknown_suggestion<'suggestion>(
 fn top_level_pick(
     categories: &[Category],
     suggestion: Option<&Category>,
-    other_options: &[&'static str],
+    other_options_before_categories: &[&'static str],
+    other_options_after_categories: &[&'static str],
     suggested_other_option: Option<&'static str>,
 ) -> Result<Option<Picked>, KakeboError> {
     let top_level = top_level_categories(categories);
-    let options: Vec<&str> = top_level
+    let options: Vec<&str> = other_options_before_categories
         .iter()
-        .map(|category| category.0.as_str())
+        .copied()
+        .chain(top_level.iter().map(|category| category.0.as_str()))
         .chain([NEW_CATEGORY])
-        .chain(other_options.iter().copied())
+        .chain(other_options_after_categories.iter().copied())
         .collect();
     let suggested_top_level =
         suggestion.map(|suggested| suggested.parent().unwrap_or(suggested.clone()));
@@ -418,7 +422,10 @@ fn top_level_pick(
     let Some(selected) = selection else {
         return Ok(None);
     };
-    let other = other_options.iter().find(|option| **option == selected);
+    let other = other_options_before_categories
+        .iter()
+        .chain(other_options_after_categories)
+        .find(|option| **option == selected);
     Ok(Some(match (other, selected) {
         (Some(other), _) => Picked::Other(other),
         (None, NEW_CATEGORY) => Picked::Category(CategoryPick::New),

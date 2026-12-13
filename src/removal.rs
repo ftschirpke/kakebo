@@ -33,16 +33,43 @@ fn assignment_label(assignment: &Assignment) -> String {
     }
 }
 
-fn row_of(transaction: &Transaction) -> StoredRow {
+struct ColumnWidths {
+    account: usize,
+    amount: usize,
+}
+
+fn widest<'stored>(texts: impl Iterator<Item = &'stored str>) -> usize {
+    texts.map(|text| text.chars().count()).max().unwrap_or(0)
+}
+
+fn column_widths(stored: &[Transaction]) -> ColumnWidths {
+    let amounts: Vec<String> = stored
+        .iter()
+        .map(|transaction| transaction.bank.amount.to_string())
+        .collect();
+    ColumnWidths {
+        account: widest(
+            stored
+                .iter()
+                .map(|transaction| transaction.bank.account.0.as_str()),
+        ),
+        amount: widest(amounts.iter().map(String::as_str)),
+    }
+}
+
+fn row_of(transaction: &Transaction, widths: &ColumnWidths) -> StoredRow {
     let bank = &transaction.bank;
     StoredRow {
         id: bank.id.clone(),
         label: format!(
-            "{}  {}  {}  [{}]",
+            "{}  {:<account_width$}  {:>amount_width$}  {}  [{}]",
             bank.booking_date,
-            bank.amount,
+            bank.account.0,
+            bank.amount.to_string(),
             bank.counterparty,
-            assignment_label(&transaction.assignment)
+            assignment_label(&transaction.assignment),
+            account_width = widths.account,
+            amount_width = widths.amount,
         ),
     }
 }
@@ -53,7 +80,12 @@ pub fn rows_last_stored_first(
     month: Date,
 ) -> Result<Vec<StoredRow>, KakeboError> {
     let stored = manager.records::<Transaction>(&vault.transactions_of_month(month))?;
-    Ok(stored.iter().rev().map(row_of).collect())
+    let widths = column_widths(stored);
+    Ok(stored
+        .iter()
+        .rev()
+        .map(|transaction| row_of(transaction, &widths))
+        .collect())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -91,7 +123,7 @@ mod tests {
     use crate::{
         entries::{
             group_payment::{GroupPaymentId, PersonId},
-            transaction::{BankTransaction, RepaidGroupPayments},
+            transaction::{AccountId, BankTransaction, RepaidGroupPayments},
         },
         file_management::CacheLimits,
         import,
@@ -150,12 +182,39 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "2026-12-13  -42.50  PayPal  [transfer]",
-                "2026-12-12  -42.50  Trattoria  [group payment 2026-3]",
-                "2026-12-11  -42.50  REWE  [groceries]",
+                "2026-12-13  giro  -42.50  PayPal  [transfer]",
+                "2026-12-12  giro  -42.50  Trattoria  [group payment 2026-3]",
+                "2026-12-11  giro  -42.50  REWE  [groceries]",
             ]
         );
         assert_eq!(rows[0].id, id("c3"));
+    }
+
+    #[test]
+    fn account_and_amount_columns_aligned() {
+        let directory = TestDirectory::new("removal-aligned");
+        let vault = Vault::in_directory(directory.path());
+        let salary = BankTransaction {
+            account: AccountId("paypal".to_string()),
+            amount: rust_decimal::Decimal::new(234567, 2),
+            ..on_day("b2", 12, "Employer")
+        };
+        let stored = vec![
+            on_day("a1", 11, "REWE").assigned(groceries(), None),
+            salary.assigned(groceries(), None),
+        ];
+        let mut manager = manager_with_stored(&vault, stored);
+
+        let rows = rows_last_stored_first(&mut manager, &vault, DECEMBER).unwrap();
+
+        let labels: Vec<String> = rows.iter().map(StoredRow::to_string).collect();
+        assert_eq!(
+            labels,
+            [
+                "2026-12-12  paypal  2345.67  Employer  [groceries]",
+                "2026-12-11  giro     -42.50  REWE  [groceries]",
+            ]
+        );
     }
 
     #[test]
