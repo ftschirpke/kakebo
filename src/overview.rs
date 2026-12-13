@@ -11,8 +11,8 @@ use crate::{
     errors::KakeboError,
 };
 
-const NO_SUBCATEGORY_LABEL: &str = "(no subcategory)";
-const SUBCATEGORY_INDENTATION: &str = "  ";
+pub const NO_SUBCATEGORY_LABEL: &str = "(no subcategory)";
+pub const SUBCATEGORY_INDENTATION: &str = "  ";
 const BAR_CHARACTER: &str = "█";
 const EIGHTHS_PER_CHARACTER: usize = 8;
 const PARTIAL_BAR_CHARACTERS: [&str; EIGHTHS_PER_CHARACTER] =
@@ -25,10 +25,10 @@ const SHOWN_DECIMAL_PLACES: u32 = 2;
 const PERCENT: Decimal = Decimal::ONE_HUNDRED;
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CategorySpending {
+pub struct CategoryBalance {
     pub category: Category,
-    pub spent: Decimal,
-    pub spent_by_subcategory: Vec<(String, Decimal)>,
+    pub balance: Decimal,
+    pub balance_by_subcategory: Vec<(String, Decimal)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,7 +39,7 @@ pub struct MonthlyOverview {
     pub lent: Decimal,
     pub repaid: Decimal,
     pub transfer_balance: Decimal,
-    pub spending_largest_first: Vec<CategorySpending>,
+    pub categories_largest_first: Vec<CategoryBalance>,
 }
 
 fn paid_group_payment<'payments>(
@@ -70,7 +70,16 @@ fn split_amounts<'transaction>(
         .collect()
 }
 
-impl MonthlyOverview {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MonthlyBalances {
+    pub transaction_count: usize,
+    pub by_subcategory_of_category: BTreeMap<Category, BTreeMap<String, Decimal>>,
+    pub lent: Decimal,
+    pub repaid: Decimal,
+    pub transfer_balance: Decimal,
+}
+
+impl MonthlyBalances {
     pub fn of(
         transactions: &[Transaction],
         group_payments: &[GroupPayment],
@@ -111,59 +120,84 @@ impl MonthlyOverview {
                     .or_default() += own_amount;
             }
         }
-
-        let mut income = Decimal::ZERO;
-        let mut spending_largest_first = Vec::new();
-        for (category, balances) in balance_by_subcategory {
-            let balance: Decimal = balances.values().sum();
-            if balance >= Decimal::ZERO {
-                income += balance;
-                continue;
-            }
-            let has_subcategories = balances.keys().any(|name| name != NO_SUBCATEGORY_LABEL);
-            let mut spent_by_subcategory: Vec<(String, Decimal)> = balances
-                .into_iter()
-                .filter(|_| has_subcategories)
-                .map(|(subcategory, balance)| (subcategory, -balance))
-                .collect();
-            spent_by_subcategory.sort_by(|(_, spent), (_, other)| other.cmp(spent));
-            spending_largest_first.push(CategorySpending {
-                category,
-                spent: -balance,
-                spent_by_subcategory,
-            });
-        }
-        spending_largest_first.sort_by(|spending, other| other.spent.cmp(&spending.spent));
-
         Ok(Self {
             transaction_count: transactions.len(),
-            spent: spending_largest_first
-                .iter()
-                .map(|spending| spending.spent)
-                .sum(),
-            income,
+            by_subcategory_of_category: balance_by_subcategory,
             lent,
             repaid,
             transfer_balance,
-            spending_largest_first,
         })
     }
 }
 
+impl MonthlyOverview {
+    pub fn of(
+        transactions: &[Transaction],
+        group_payments: &[GroupPayment],
+    ) -> Result<Self, KakeboError> {
+        let MonthlyBalances {
+            transaction_count,
+            by_subcategory_of_category,
+            lent,
+            repaid,
+            transfer_balance,
+        } = MonthlyBalances::of(transactions, group_payments)?;
+        let mut income = Decimal::ZERO;
+        let mut spent = Decimal::ZERO;
+        let mut categories_largest_first = Vec::new();
+        for (category, balances) in by_subcategory_of_category {
+            let balance: Decimal = balances.values().sum();
+            if is_income(balance) {
+                income += balance;
+            } else {
+                spent -= balance;
+            }
+            let has_subcategories = balances.keys().any(|name| name != NO_SUBCATEGORY_LABEL);
+            let mut balance_by_subcategory: Vec<(String, Decimal)> =
+                balances.into_iter().filter(|_| has_subcategories).collect();
+            balance_by_subcategory
+                .sort_by(|(_, balance), (_, other)| other.abs().cmp(&balance.abs()));
+            categories_largest_first.push(CategoryBalance {
+                category,
+                balance,
+                balance_by_subcategory,
+            });
+        }
+        categories_largest_first
+            .sort_by(|category, other| other.balance.abs().cmp(&category.balance.abs()));
+
+        Ok(Self {
+            transaction_count,
+            spent,
+            income,
+            lent,
+            repaid,
+            transfer_balance,
+            categories_largest_first,
+        })
+    }
+}
+
+fn is_income(balance_of_category: Decimal) -> bool {
+    balance_of_category >= Decimal::ZERO
+}
+
 struct Row {
     label: String,
-    spent: Decimal,
-    percent_of_all_spending: Decimal,
+    is_income: bool,
+    amount: Decimal,
+    percent_of_income_or_spending: Decimal,
+    spent_drawn_as_bar: Decimal,
 }
 
-fn percent_of(spent: Decimal, all_spending: Decimal) -> Decimal {
-    if all_spending.is_zero() {
+fn percent_of(balance: Decimal, all_of_kind: Decimal) -> Decimal {
+    if all_of_kind.is_zero() {
         return Decimal::ZERO;
     }
-    (spent / all_spending * PERCENT).round_dp(SHOWN_PERCENT_DECIMAL_PLACES)
+    (balance.abs() / all_of_kind * PERCENT).round_dp(SHOWN_PERCENT_DECIMAL_PLACES)
 }
 
-fn money(amount: Decimal) -> String {
+pub fn money(amount: Decimal) -> String {
     format!(
         "{:.places$}",
         amount.round_dp(SHOWN_DECIMAL_PLACES),
@@ -190,20 +224,33 @@ fn bar(spent: Decimal, largest_spent: Decimal) -> String {
 
 fn rows(overview: &MonthlyOverview) -> Vec<Row> {
     let mut rows = Vec::new();
-    for spending in &overview.spending_largest_first {
-        rows.push(Row {
-            label: spending.category.0.clone(),
-            spent: spending.spent,
-            percent_of_all_spending: percent_of(spending.spent, overview.spent),
-        });
-        for (subcategory, spent) in &spending.spent_by_subcategory {
-            rows.push(Row {
-                label: format!("{SUBCATEGORY_INDENTATION}{subcategory}"),
-                spent: *spent,
-                percent_of_all_spending: percent_of(*spent, overview.spent),
-            });
+    for category in &overview.categories_largest_first {
+        let is_income = is_income(category.balance);
+        let row = |label: String, balance: Decimal| Row {
+            label,
+            is_income,
+            amount: match is_income {
+                true => balance,
+                false => Decimal::ZERO - balance,
+            },
+            percent_of_income_or_spending: match is_income {
+                true => percent_of(balance, overview.income),
+                false => percent_of(balance, overview.spent),
+            },
+            spent_drawn_as_bar: match is_income {
+                true => Decimal::ZERO,
+                false => -balance,
+            },
+        };
+        rows.push(row(category.category.0.clone(), category.balance));
+        for (subcategory, balance) in &category.balance_by_subcategory {
+            rows.push(row(
+                format!("{SUBCATEGORY_INDENTATION}{subcategory}"),
+                *balance,
+            ));
         }
     }
+    rows.sort_by_key(|row| row.is_income);
     rows
 }
 
@@ -237,28 +284,34 @@ pub fn render(day_in_month: Date, overview: &MonthlyOverview) -> String {
         .unwrap_or_default();
     let amount_width = rows
         .iter()
-        .map(|row| money(row.spent).len())
+        .map(|row| money(row.amount).len())
         .max()
         .unwrap_or_default();
     let largest_spent = rows
         .iter()
-        .map(|row| row.spent)
+        .map(|row| row.spent_drawn_as_bar)
         .max()
         .unwrap_or(Decimal::ZERO);
 
     let mut lines = vec![heading, String::new()];
-    for row in rows {
-        let amount = money(row.spent);
-        let bar = bar(row.spent, largest_spent);
+    let first_income_row = rows.iter().position(|row| row.is_income);
+    for (position, row) in rows.iter().enumerate() {
+        let is_first_income_after_spending = Some(position) == first_income_row && position > 0;
+        if is_first_income_after_spending {
+            lines.push(String::new());
+        }
+        let amount = money(row.amount);
+        let bar = bar(row.spent_drawn_as_bar, largest_spent);
         let percent = format!(
             "{:.places$}",
-            row.percent_of_all_spending,
+            row.percent_of_income_or_spending,
             places = SHOWN_PERCENT_DECIMAL_PLACES as usize
         );
-        lines.push(format!(
+        let line = format!(
             "{:<label_width$}  {amount:>amount_width$}  {percent:>PERCENT_WIDTH$} %  {bar}",
             row.label
-        ));
+        );
+        lines.push(line.trim_end().to_string());
     }
     lines.join("\n")
 }
@@ -269,7 +322,7 @@ mod tests {
     use crate::{
         entries::{
             group_payment::{PersonId, Share},
-            transaction::{Part, RepaidGroupPayments},
+            transaction::{AccountId, Part, RepaidGroupPayments},
         },
         test_support::{bank_transaction, category},
     };
@@ -334,6 +387,18 @@ mod tests {
     }
 
     #[test]
+    fn transactions_of_all_accounts_counted_together() {
+        let mut paypal_purchase = transaction(-3000, "groceries");
+        paypal_purchase.bank.account = AccountId("paypal".to_string());
+        let transactions = [transaction(-7000, "groceries"), paypal_purchase];
+
+        let overview = MonthlyOverview::of(&transactions, &[]).unwrap();
+
+        assert_eq!(overview.transaction_count, 2);
+        assert_eq!(overview.spent, euros(100));
+    }
+
+    #[test]
     fn split_parts_count_under_subcategories_and_rest_under_main() {
         let transactions = [
             split(
@@ -347,11 +412,11 @@ mod tests {
 
         assert_eq!(overview.spent, euros(60));
         assert_eq!(
-            overview.spending_largest_first[0].spent_by_subcategory,
+            overview.categories_largest_first[0].balance_by_subcategory,
             [
-                (NO_SUBCATEGORY_LABEL.to_string(), euros(30)),
-                ("fruit".to_string(), euros(22)),
-                ("sweets".to_string(), euros(8)),
+                (NO_SUBCATEGORY_LABEL.to_string(), euros(-30)),
+                ("fruit".to_string(), euros(-22)),
+                ("sweets".to_string(), euros(-8)),
             ]
         );
     }
@@ -369,7 +434,7 @@ mod tests {
         assert_eq!(overview.spent, euros(30));
         assert_eq!(overview.lent, euros(60));
         assert_eq!(
-            overview.spending_largest_first[0].category,
+            overview.categories_largest_first[0].category,
             category("Restaurant")
         );
     }
@@ -424,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn spending_grouped_by_category_largest_first() {
+    fn income_and_spending_grouped_by_category_largest_first() {
         let overview = MonthlyOverview::of(&december_transactions(), &[]).unwrap();
 
         assert_eq!(
@@ -436,19 +501,24 @@ mod tests {
                 lent: euros(0),
                 repaid: euros(0),
                 transfer_balance: euros(0),
-                spending_largest_first: vec![
-                    CategorySpending {
-                        category: category("rent"),
-                        spent: euros(600),
-                        spent_by_subcategory: vec![],
+                categories_largest_first: vec![
+                    CategoryBalance {
+                        category: category("salary"),
+                        balance: euros(2000),
+                        balance_by_subcategory: vec![],
                     },
-                    CategorySpending {
+                    CategoryBalance {
+                        category: category("rent"),
+                        balance: euros(-600),
+                        balance_by_subcategory: vec![],
+                    },
+                    CategoryBalance {
                         category: category("groceries"),
-                        spent: euros(120),
-                        spent_by_subcategory: vec![
-                            (NO_SUBCATEGORY_LABEL.to_string(), euros(60)),
-                            ("sweets".to_string(), euros(40)),
-                            ("vegetables".to_string(), euros(20)),
+                        balance: euros(-120),
+                        balance_by_subcategory: vec![
+                            (NO_SUBCATEGORY_LABEL.to_string(), euros(-60)),
+                            ("sweets".to_string(), euros(-40)),
+                            ("vegetables".to_string(), euros(-20)),
                         ],
                     },
                 ],
@@ -470,7 +540,7 @@ mod tests {
         let overview = MonthlyOverview::of(&[], &[]).unwrap();
 
         assert_eq!(overview.spent, Decimal::ZERO);
-        assert!(overview.spending_largest_first.is_empty());
+        assert!(overview.categories_largest_first.is_empty());
         assert_eq!(
             render(DECEMBER, &overview),
             "December 2026   0 transactions   spent 0.00   income 0.00\n"
@@ -485,11 +555,13 @@ mod tests {
         let expected = [
             "December 2026   6 transactions   spent 720.00   income 2000.00".to_string(),
             String::new(),
-            format!("rent                600.00   83.3 %  {}", bar_of(30)),
-            format!("groceries           120.00   16.7 %  {}", bar_of(6)),
-            format!("  (no subcategory)   60.00    8.3 %  {}", bar_of(3)),
-            format!("  sweets             40.00    5.6 %  {}", bar_of(2)),
-            format!("  vegetables         20.00    2.8 %  {}", bar_of(1)),
+            format!("rent                 600.00   83.3 %  {}", bar_of(30)),
+            format!("groceries            120.00   16.7 %  {}", bar_of(6)),
+            format!("  (no subcategory)    60.00    8.3 %  {}", bar_of(3)),
+            format!("  sweets              40.00    5.6 %  {}", bar_of(2)),
+            format!("  vegetables          20.00    2.8 %  {}", bar_of(1)),
+            String::new(),
+            "salary              2000.00  100.0 %".to_string(),
         ]
         .join("\n");
 

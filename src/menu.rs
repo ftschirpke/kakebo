@@ -13,8 +13,9 @@ use crate::{
         account_format::{self, AccountFormats},
         prompt::PromptDecider,
     },
-    overview::{self, MonthlyOverview},
+    overview::{self, MonthlyBalances, MonthlyOverview},
     removal,
+    span_overview::{self, SpanOverview},
     vault::Vault,
     vault_key::VaultKey,
 };
@@ -22,6 +23,7 @@ use crate::{
 const IMPORT_CSV: &str = "Import CSV";
 const NEW_GROUP_PAYMENT: &str = "New group payment";
 const MONTHLY_OVERVIEW: &str = "Monthly overview";
+const OVERVIEW_OF_SEVERAL_MONTHS: &str = "Overview of several months";
 const REMOVE_TRANSACTION: &str = "Remove transaction";
 const QUIT: &str = "Quit";
 const MONTH_LABEL_FORMAT: &str = "%Y-%m";
@@ -56,6 +58,7 @@ pub fn run(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> 
             IMPORT_CSV,
             NEW_GROUP_PAYMENT,
             MONTHLY_OVERVIEW,
+            OVERVIEW_OF_SEVERAL_MONTHS,
             REMOVE_TRANSACTION,
             QUIT,
         ];
@@ -63,6 +66,7 @@ pub fn run(manager: &mut FileManager, vault: &Vault) -> Result<(), KakeboError> 
             Some(IMPORT_CSV) => import_csv_at_prompted_path(manager, vault),
             Some(NEW_GROUP_PAYMENT) => new_group_payment(manager, vault),
             Some(MONTHLY_OVERVIEW) => show_monthly_overview(manager, vault),
+            Some(OVERVIEW_OF_SEVERAL_MONTHS) => show_overview_of_several_months(manager, vault),
             Some(REMOVE_TRANSACTION) => remove_transaction(manager, vault),
             _ => return Ok(()),
         };
@@ -103,6 +107,10 @@ pub fn import_v1_group_export(
 }
 
 fn prompted_month(vault: &Vault) -> Result<Option<Date>, KakeboError> {
+    prompted_month_as(vault, "Month")
+}
+
+fn prompted_month_as(vault: &Vault, question: &str) -> Result<Option<Date>, KakeboError> {
     let months = vault.months_with_transactions_newest_first()?;
     if months.is_empty() {
         println!("No transactions stored yet.");
@@ -112,7 +120,7 @@ fn prompted_month(vault: &Vault) -> Result<Option<Date>, KakeboError> {
         .iter()
         .map(|month| month.strftime(MONTH_LABEL_FORMAT).to_string())
         .collect();
-    let Some(chosen) = Select::new("Month", labels.clone()).prompt_skippable()? else {
+    let Some(chosen) = Select::new(question, labels.clone()).prompt_skippable()? else {
         return Ok(None);
     };
     let position = labels.iter().position(|label| *label == chosen);
@@ -127,6 +135,34 @@ fn show_monthly_overview(manager: &mut FileManager, vault: &Vault) -> Result<(),
     let transactions = manager.records::<Transaction>(&vault.transactions_of_month(month))?;
     let overview = MonthlyOverview::of(transactions, &all_group_payments)?;
     println!("\n{}\n", overview::render(month, &overview));
+    Ok(())
+}
+
+fn show_overview_of_several_months(
+    manager: &mut FileManager,
+    vault: &Vault,
+) -> Result<(), KakeboError> {
+    let Some(one_end) = prompted_month_as(vault, "First month")? else {
+        return Ok(());
+    };
+    let Some(other_end) = prompted_month_as(vault, "Last month")? else {
+        return Ok(());
+    };
+    let span = one_end.min(other_end)..=one_end.max(other_end);
+    let all_group_payments = group_payments::links::all_group_payments(manager, vault)?;
+    let mut months_oldest_first = vault.months_with_transactions_newest_first()?;
+    months_oldest_first.reverse();
+    let mut balances_by_month = Vec::new();
+    for month in months_oldest_first {
+        if !span.contains(&month) {
+            continue;
+        }
+        let stored = manager.records::<Transaction>(&vault.transactions_of_month(month))?;
+        let balances = MonthlyBalances::of(stored, &all_group_payments)?;
+        balances_by_month.push((month, balances));
+    }
+    let overview = SpanOverview::of(&balances_by_month);
+    println!("\n{}\n", span_overview::render(&overview));
     Ok(())
 }
 

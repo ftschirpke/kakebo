@@ -36,6 +36,7 @@ mod import;
 mod menu;
 mod overview;
 mod removal;
+mod span_overview;
 #[cfg(test)]
 mod test_support;
 mod types;
